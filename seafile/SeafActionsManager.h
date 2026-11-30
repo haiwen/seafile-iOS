@@ -67,6 +67,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// The titles the directory "…" menu offers for this directory, in display order.
 + (NSArray<NSString *> *)directoryActionTitles:(SeafDir *)directory;
 
+/// The sort action (S_SORT_NAME or S_SORT_MTIME) matching the directory's selected sort
+/// order, shown checked in the directory menu.
++ (NSString *)selectedSortTitle:(SeafDir *)directory;
+
 + (void)entryAction:(SeafBase *)entry inEncryptedRepo:(BOOL)encrypted inTargetVC:(UIViewController *)targetVC fromView:(UIView *)view actionBlock:(ActionType)block;
 
 + (void)exportByActivityView:(NSArray <NSURL *> *)urls item:(id _Nullable)item targerVC:(UIViewController *)targetVC;

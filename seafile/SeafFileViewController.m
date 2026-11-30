@@ -167,6 +167,7 @@ static BOOL SeafEntriesMatchForPreview(id entry, id previewItem)
 @property (strong, retain) NSArray *thumbs;// Array of thumbnail entries.
 @property SeafUploadFile *ufile; // The file being uploaded.
 @property (nonatomic, strong) NSArray *allItems;// All items in the current directory.
+@property (nonatomic, copy) NSString *allItemsSortKey;// Sort order allItems was fetched with.
 
 //@property (nonatomic, strong) NSMutableDictionary *expandedSections; // Dictionary to store expanded sections
 
@@ -629,6 +630,13 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
         [self applyViewMode];
     }
 
+    // The sort order is shared by every folder. If it was changed on a page further down,
+    // this page still lists items in the old order; re-sort it on the way back.
+    if (_directory && _allItems && self.allItemsSortKey
+        && ![self.allItemsSortKey isEqualToString:[_directory currentSortKey]]) {
+        [self reloadTable];
+    }
+
     // UIViewController no longer provides UITableViewController's
     // clearsSelectionOnViewWillAppear; clear list selection on return.
     if (![self isGridModeActive]) {
@@ -874,6 +882,8 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
         @[S_NEWFILE, S_MKDIR, S_MKLIB],
         @[S_SORT_NAME, S_SORT_MTIME],
     ];
+    // The menu is rebuilt each time it opens, so the check follows the current sort order.
+    NSString *selectedSort = [SeafActionsManager selectedSortTitle:self.directory];
     NSMutableArray<UIMenuElement *> *sections = [NSMutableArray array];
     @weakify(self);
     for (NSArray<NSString *> *group in groups) {
@@ -882,10 +892,14 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
             if (![titles containsObject:title]) continue;
             NSString *symbol = symbols[title];
             UIImage *image = symbol ? [UIImage systemImageNamed:symbol] : nil;
-            [actions addObject:[UIAction actionWithTitle:title image:image identifier:nil handler:^(__kindof UIAction *action) {
+            UIAction *action = [UIAction actionWithTitle:title image:image identifier:nil handler:^(__kindof UIAction *action) {
                 @strongify(self);
                 [self handleAction:title];
-            }]];
+            }];
+            if ([title isEqualToString:selectedSort]) {
+                action.state = UIMenuElementStateOn;
+            }
+            [actions addObject:action];
         }
         if (actions.count == 0) continue;
         [sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
@@ -1424,6 +1438,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 {
     if (!_allItems) {
         _allItems = _directory.allItems;
+        self.allItemsSortKey = [_directory currentSortKey];
     }
     return _allItems;
 }
