@@ -30,12 +30,15 @@ typedef NSComparisonResult (^SeafCmpFunc)(id obj1, id obj2, SeafSortableCmp comp
 #pragma mark - Natural Sort Helpers (matching web frontend logic)
 
 /// Check if the string contains only ASCII letters and digits.
+/// Not alphanumericCharacterSet: it includes Chinese characters, which would send them through
+/// the fast path against ASCII names but not against other names, making the order inconsistent.
 static BOOL seafIsLetterOrNumber(NSString *str) {
     if (str.length == 0) return NO;
     static NSCharacterSet *nonAlnum = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSMutableCharacterSet *alnum = [NSMutableCharacterSet alphanumericCharacterSet];
+        NSCharacterSet *alnum = [NSCharacterSet characterSetWithCharactersInString:
+                                 @"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"];
         nonAlnum = [alnum invertedSet];
     });
     return [str rangeOfCharacterFromSet:nonAlnum].location == NSNotFound;
@@ -143,16 +146,14 @@ static NSComparisonResult seafNaturalCompare(NSString *a, NSString *b) {
 #pragma mark - Sort Comparators
 
 static SeafCmpFunc seafCmpFunc = ^(id obj1, id obj2, SeafSortableCmp comparator) {
+    // Folders always come before files; the selected order applies within each group.
+    BOOL isDir1 = [obj1 isKindOfClass:[SeafDir class]];
+    BOOL isDir2 = [obj2 isKindOfClass:[SeafDir class]];
+    if (isDir1 != isDir2) {
+        return isDir1 ? NSOrderedAscending : NSOrderedDescending;
+    }
     if ([obj1 conformsToProtocol:@protocol(SeafSortable)] && [obj2 conformsToProtocol:@protocol(SeafSortable)]) {
         return comparator((id<SeafSortable>)obj1, (id<SeafSortable>)obj2);
-    } else if ([obj1 isKindOfClass:[SeafDir class]] && [obj2 isKindOfClass:[SeafDir class]]) {
-        return seafNaturalCompare([(SeafDir *)obj1 name], [(SeafDir *)obj2 name]);
-    } else if ([obj1 isKindOfClass:[SeafDir class]] || [obj2 isKindOfClass:[SeafDir class]]) {
-        if ([obj1 isKindOfClass:[SeafDir class]]) {
-            return NSOrderedAscending;
-        } else {
-            return NSOrderedDescending;
-        }
     }
     return NSOrderedSame;
 };
@@ -166,7 +167,12 @@ static NSComparator seafSortByName = ^(id a, id b) {
 
 static NSComparator seafSortByMtime = ^(id a, id b) {
     return seafCmpFunc(a, b, ^(id<SeafSortable> obj1, id<SeafSortable> obj2) {
-        return [[NSNumber numberWithLongLong:obj2.mtime] compare:[NSNumber numberWithLongLong:obj1.mtime]];
+        // Newest first; equal times fall back to name so the order stays stable across reloads.
+        long long t1 = obj1.mtime, t2 = obj2.mtime;
+        if (t1 != t2) {
+            return t1 > t2 ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return seafNaturalCompare(obj1.name, obj2.name);
     });
 };
 
@@ -174,6 +180,7 @@ static NSComparator seafSortByMtime = ^(id a, id b) {
 @interface SeafDir ()
 @property NSObject *uploadLock;
 @property (readonly, nonatomic) NSMutableArray *uploadItems;//Files being uploaded in the current directory.
+@property (nonatomic, copy) NSString *allItemsSortKey;// Sort order _allItems was sorted by.
 
 // File size index for Live Photo detection
 @property (nonatomic, strong, readwrite) NSDictionary<NSString *, NSNumber *> *serverFileIndex;
@@ -606,14 +613,18 @@ static BOOL SeafFPResponseHasListing(id JSON)
      _allItems = nil;
 }
 
+- (NSString *)currentSortKey
+{
+    id key = [SeafStorage.sharedObject objectForKey:[self configKeyForSort]];
+    if ([key isKindOfClass:[NSString class]] && [@"MTIME" caseInsensitiveCompare:key] == NSOrderedSame) {
+        return @"MTIME";
+    }
+    return @"NAME";
+}
+
 - (NSComparator)getCmpFunc
 {
-    NSString *confKey = [self configKeyForSort];
-    NSString *key = [SeafStorage.sharedObject objectForKey:confKey];
-    if ([@"MTIME" caseInsensitiveCompare:key] == NSOrderedSame) {
-        return seafSortByMtime;
-    }
-    return seafSortByName;
+    return [[self currentSortKey] isEqualToString:@"MTIME"] ? seafSortByMtime : seafSortByName;
 }
 
 - (void)loadedItems:(NSMutableArray *)items
@@ -661,7 +672,10 @@ static BOOL SeafFPResponseHasListing(id JSON)
 
 - (NSArray *)allItems
 {
-    if (_allItems)
+    // The sort order is shared by all folders, so it may have been changed in another
+    // folder since this list was cached; re-sort instead of returning the old order.
+    NSString *sortKey = [self currentSortKey];
+    if (_allItems && [sortKey isEqualToString:self.allItemsSortKey])
         return _allItems;
 
     NSMutableArray *arr = [[NSMutableArray alloc] init];
@@ -671,6 +685,7 @@ static BOOL SeafFPResponseHasListing(id JSON)
      }
     [self sortItems:arr];
     _allItems = arr;
+    self.allItemsSortKey = sortKey;
     return _allItems;
 }
 

@@ -7,14 +7,16 @@
 //
 
 #import "SeafBase.h"
+#import "SeafPreView.h"
 @class SeafUploadFile;
 @class SeafFile;
 
 /**
  * @class SeafDir
  * @discussion Represents a directory in the Seafile server, allowing navigation and management of its contents.
+ * Sortable by name and mtime like files, so folders follow the selected sort order.
  */
-@interface SeafDir : SeafBase
+@interface SeafDir : SeafBase <SeafSortable>
 
 /**
  * Initializes a new instance of the directory with the specified details.
@@ -80,6 +82,12 @@
  * @return A string representing the configuration key.
  */
 - (NSString *)configKeyForSort;
+
+/**
+ * The selected sort order, @"NAME" or @"MTIME". It is stored per kind of list, not per
+ * directory, so changing it in one folder applies to every folder.
+ */
+- (NSString *)currentSortKey;
 
 /**
  * Re-sorts the directory items by name.

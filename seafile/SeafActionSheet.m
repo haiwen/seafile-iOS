@@ -43,14 +43,46 @@
 @property (nonatomic, assign) NSUInteger row;
 @property (nonatomic, strong) UIColor *normalColor;
 @property (nonatomic, strong) UIColor *highlightColor;
+@property (nonatomic, assign) BOOL checked;// Shows a check mark at the trailing edge.
+@property (nonatomic, strong) UIImageView *checkView;
 
 @end
+
+static const CGFloat kCheckSize = 14.0f;
+static const CGFloat kCheckTrailingInset = 14.0f;
 
 @implementation SeafSectionButton
 
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
     self.backgroundColor = highlighted ? self.highlightColor : self.normalColor;
+}
+
+- (void)setChecked:(BOOL)checked {
+    _checked = checked;
+    if (checked && !self.checkView) {
+        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:kCheckSize weight:UIImageSymbolWeightSemibold];
+        self.checkView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"checkmark" withConfiguration:config]];
+        self.checkView.contentMode = UIViewContentModeCenter;
+        self.checkView.tintColor = [SeafTheme primaryText];
+        [self addSubview:self.checkView];
+    }
+    self.checkView.hidden = !checked;
+    // Keep the title clear of the check mark.
+    UIEdgeInsets insets = self.titleEdgeInsets;
+    insets.right = checked ? kCheckSize + kCheckTrailingInset * 2 : 0;
+    self.titleEdgeInsets = insets;
+    self.accessibilityTraits = checked ? (UIAccessibilityTraitButton | UIAccessibilityTraitSelected) : UIAccessibilityTraitButton;
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.checkView) {
+        CGFloat side = kCheckSize + 6.0f;
+        self.checkView.frame = CGRectMake(CGRectGetWidth(self.bounds) - kCheckTrailingInset - side,
+                                          (CGRectGetHeight(self.bounds) - side) / 2.0f, side, side);
+    }
 }
 
 @end
@@ -471,6 +503,15 @@ static BOOL disableCustomEasing = NO;
     return self;
 }
 
+- (void)setCheckedTitles:(NSArray<NSString *> *)checkedTitles {
+    _checkedTitles = [checkedTitles copy];
+    for (SeafActionSheetSection *section in self.sections) {
+        for (SeafSectionButton *button in section.buttons) {
+            button.checked = [_checkedTitles containsObject:button.currentTitle];
+        }
+    }
+}
+
 #pragma mark Overrides
 
 + (Class)layerClass {
@@ -714,10 +755,12 @@ static BOOL disableCustomEasing = NO;
     for (NSUInteger sectionIndex = 0; sectionIndex < self.sections.count; sectionIndex++) {
         SeafActionSheetSection *section = self.sections[sectionIndex];
         for (NSUInteger row = 0; row < section.buttons.count; row++) {
-            UIButton *button = section.buttons[row];
+            SeafSectionButton *button = section.buttons[row];
             NSIndexPath *indexPath = [NSIndexPath indexPathForRow:row inSection:sectionIndex];
+            // UIAlertAction has no public check mark; actions are matched by index, not title.
+            NSString *title = button.checked ? [@"✓ " stringByAppendingString:button.currentTitle] : button.currentTitle;
             // The presented alert retains the facade until the action completes.
-            UIAlertAction *action = [UIAlertAction actionWithTitle:button.currentTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            UIAlertAction *action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                 [self buttonPressed:indexPath];
             }];
             action.enabled = button.enabled;

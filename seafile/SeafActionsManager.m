@@ -129,11 +129,16 @@
     return @[S_SORT_NAME, S_SORT_MTIME];
 }
 
++ (NSString *)selectedSortTitle:(SeafDir *)directory {
+    return [[directory currentSortKey] isEqualToString:@"MTIME"] ? S_SORT_MTIME : S_SORT_NAME;
+}
+
 + (void)directoryAction:(SeafDir*)directory photos:(NSArray *)photos inTargetVC:(UIViewController *)targetVC fromItem:(UIBarButtonItem *)item actionBlock:(ActionType)block {
     NSArray<NSString *> *titles = [self directoryActionTitles:directory];
 
     SeafActionSheet *actionSheet = [SeafActionSheet actionSheetWithTitles:titles];
     actionSheet.targetVC = targetVC;
+    actionSheet.checkedTitles = @[[self selectedSortTitle:directory]];
     
     [actionSheet setButtonPressedBlock:^(SeafActionSheet *actionSheet, NSIndexPath *indexPath){
         [actionSheet dismissAnimated:YES];
