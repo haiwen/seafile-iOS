@@ -548,6 +548,7 @@
         self.ufile.model.editedFileOid = self.oid;
         if (self.uploadTaskId.length > 0) {
             self.ufile.model.taskId = self.uploadTaskId;
+            self.ufile.model.creatorAcknowledgesReceipt = YES;
         }
         if (self.isFileEditedAgain) {// is edited before upload completed
             self.ufile.model.shouldShowUploadFailure = false;

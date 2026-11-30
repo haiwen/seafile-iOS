@@ -26,6 +26,8 @@ typedef NS_ENUM(NSInteger, SeafResumableVerifyResult) {
     /// Network error or unexpected answer; worth trying again later.
     SeafResumableVerifyTransient,
     SeafResumableVerifyCancelled,
+    /// 429: the account cools down (hardening plan §3.4).
+    SeafResumableVerifyThrottled,
 };
 
 @interface SeafResumableUploadVerifier : NSObject

@@ -124,6 +124,7 @@
     r.inflightHash = self.inflightHash;
     r.state = self.state;
     r.finalSentAt = self.finalSentAt;
+    r.finalSends = self.finalSends;
     r.committedName = self.committedName;
     r.oid = self.oid;
     r.renameSnapshot = self.renameSnapshot;

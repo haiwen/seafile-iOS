@@ -538,8 +538,10 @@
             [self.staredFileDelegate uploadComplete:!error file:self oid:oid];
         }
         // Whoever queued the task has recorded its completion by now: the
-        // resumable receipt kept for crash recovery can go (plan §6.6).
-        if (!error) {
+        // resumable receipt kept for crash recovery can go (plan §6.6). Not
+        // when the creator acknowledges it itself: the Files app may still fail
+        // to record the item, and its next delivery needs the receipt.
+        if (!error && !self.model.creatorAcknowledgesReceipt) {
             [[SeafResumableUploadStore sharedStore] acknowledgeTaskId:self.model.taskId];
         }
     });

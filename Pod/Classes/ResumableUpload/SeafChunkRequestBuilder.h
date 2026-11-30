@@ -58,6 +58,20 @@ NS_ASSUME_NONNULL_BEGIN
 /// Percent-encodes everything except A-Z a-z 0-9 - _ . ~ (the server decodes with QueryUnescape).
 + (NSString *)encodedFilename:(NSString *)name;
 
+/// Whether the file at `path` (of `fileSize` bytes, sent with `lastModify`) is
+/// still what `record` uploaded, as far as the record's state needs it (hardening
+/// plan §3.5): size, segment size or last_modify differ → different; same file
+/// identity → same; otherwise every segment the state covers is hashed again.
+/// A digest that does not cover the state is `different` (`digest-incomplete`),
+/// a segment that cannot be read is `unknown`. On `same`, `identity` is the
+/// file's identity now (the caller stores it).
++ (SeafResumableContentMatch)compareFileAtPath:(NSString *)path
+                                      fileSize:(long long)fileSize
+                                    lastModify:(nullable NSString *)lastModify
+                                      toRecord:(SeafResumableUploadRecord *)record
+                                        reason:(NSString * _Nullable * _Nullable)reason
+                                      identity:(NSString * _Nullable * _Nullable)identity;
+
 @end
 
 NS_ASSUME_NONNULL_END

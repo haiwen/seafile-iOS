@@ -4,6 +4,7 @@
 //
 
 #import "SeafResumableUploadStore.h"
+#import "SeafResumableUploadPolicy.h"
 #import <sqlite3.h>
 
 static const NSTimeInterval kNotEnabledTTL = 24 * 3600;
@@ -15,7 +16,7 @@ static NSString * const kColumns =
     @"attempt_id, task_id, account, repo_id, parent_dir, target_name, target_key, staging_name, overwrite, "
     @"file_size, last_modify, file_identity, chunk_size, chunk_hashes, confirmed_offset, inflight_end, inflight_hash, "
     @"state, final_sent_at, committed_name, oid, rename_snapshot, final_name, staging_committed, verified, "
-    @"run_token, heartbeat_at, reason, created_at, updated_at, entry, probe_windows";
+    @"run_token, heartbeat_at, reason, created_at, updated_at, entry, probe_windows, final_sends";
 
 /// Number of columns in kColumns; bound as ?1...?kColumnCount.
 static int ColumnCount(void)
@@ -79,13 +80,18 @@ static int ColumnCount(void)
         "inflight_end INTEGER NOT NULL DEFAULT 0, inflight_hash TEXT, state INTEGER NOT NULL, final_sent_at REAL NOT NULL DEFAULT 0, "
         "committed_name TEXT, oid TEXT, rename_snapshot TEXT, final_name TEXT, staging_committed INTEGER NOT NULL DEFAULT 0, "
         "verified INTEGER NOT NULL DEFAULT 0, run_token TEXT, heartbeat_at REAL NOT NULL DEFAULT 0, reason TEXT, "
-        "created_at REAL NOT NULL, updated_at REAL NOT NULL, entry TEXT, probe_windows TEXT)";
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL, entry TEXT, probe_windows TEXT, final_sends INTEGER NOT NULL DEFAULT 0)";
     NSString *tombstones = @"CREATE TABLE IF NOT EXISTS tombstones (account TEXT NOT NULL, repo_id TEXT NOT NULL, "
         "parent_dir TEXT NOT NULL, staging_name TEXT NOT NULL, check_until REAL NOT NULL, "
         "PRIMARY KEY (account, repo_id, parent_dir, staging_name))";
     NSString *flags = @"CREATE TABLE IF NOT EXISTS account_flags (account TEXT PRIMARY KEY, "
         "not_enabled_until REAL NOT NULL DEFAULT 0, disabled_until REAL NOT NULL DEFAULT 0, disabled_version TEXT, "
-        "disabled_reason TEXT, regressions TEXT NOT NULL DEFAULT '')";
+        "disabled_reason TEXT, regressions TEXT NOT NULL DEFAULT '', throttled_until REAL NOT NULL DEFAULT 0, "
+        "throttle_streak INTEGER NOT NULL DEFAULT 0)";
+    // Whole-file uploads the server failed to commit, per task and content (hardening plan §3.1).
+    NSString *budget = @"CREATE TABLE IF NOT EXISTS rebuild_budget (task_id TEXT NOT NULL, content_key TEXT NOT NULL, "
+        "account TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0, next_allowed_at REAL NOT NULL DEFAULT 0, "
+        "updated_at REAL NOT NULL, PRIMARY KEY (task_id, content_key))";
     NSArray *statements = @[
         attempts,
         @"CREATE UNIQUE INDEX IF NOT EXISTS attempts_active_task ON attempts(task_id) WHERE state IN (0,1,2,3)",
@@ -94,20 +100,24 @@ static int ColumnCount(void)
         @"CREATE INDEX IF NOT EXISTS attempts_account ON attempts(account)",
         tombstones,
         flags,
+        budget,
     ];
     for (NSString *sql in statements) {
         if (![self exec:sql]) return NO;
     }
     // Columns added after the first schema; older stores get them here.
     for (NSString *column in @[@"entry", @"probe_windows"]) {
-        if (![self addColumnIfMissing:column type:@"TEXT"]) return NO;
+        if (![self addColumnIfMissing:column type:@"TEXT" table:@"attempts"]) return NO;
     }
+    if (![self addColumnIfMissing:@"final_sends" type:@"INTEGER NOT NULL DEFAULT 0" table:@"attempts"]) return NO;
+    if (![self addColumnIfMissing:@"throttled_until" type:@"REAL NOT NULL DEFAULT 0" table:@"account_flags"]) return NO;
+    if (![self addColumnIfMissing:@"throttle_streak" type:@"INTEGER NOT NULL DEFAULT 0" table:@"account_flags"]) return NO;
     return YES;
 }
 
-- (BOOL)addColumnIfMissing:(NSString *)column type:(NSString *)type
+- (BOOL)addColumnIfMissing:(NSString *)column type:(NSString *)type table:(NSString *)table
 {
-    sqlite3_stmt *stmt = [self prepare:@"PRAGMA table_info(attempts)"];
+    sqlite3_stmt *stmt = [self prepare:[NSString stringWithFormat:@"PRAGMA table_info(%@)", table]];
     if (!stmt) return NO;
     BOOL found = NO;
     while (!found && sqlite3_step(stmt) == SQLITE_ROW) {
@@ -116,7 +126,7 @@ static int ColumnCount(void)
     }
     sqlite3_finalize(stmt);
     if (found) return YES;
-    return [self exec:[NSString stringWithFormat:@"ALTER TABLE attempts ADD COLUMN %@ %@", column, type]];
+    return [self exec:[NSString stringWithFormat:@"ALTER TABLE %@ ADD COLUMN %@ %@", table, column, type]];
 }
 
 static void BindText(sqlite3_stmt *stmt, int idx, NSString *value)
@@ -141,7 +151,8 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
     return stmt;
 }
 
-/// Runs `block` inside BEGIN IMMEDIATE; commits when it returns YES.
+/// Runs `block` inside BEGIN IMMEDIATE; commits when it returns YES. YES only
+/// when the COMMIT went through: whatever the block decided is void otherwise.
 - (BOOL)write:(BOOL (^)(void))block
 {
     if (!_db) return NO;
@@ -150,9 +161,23 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
         if (![self exec:@"BEGIN IMMEDIATE"]) return;
         ok = block();
         if (ok) ok = [self exec:@"COMMIT"];
-        if (!ok) [self exec:@"ROLLBACK"];
+        // A failed COMMIT may already have rolled back (I/O errors, commit hooks).
+        if (!ok && !sqlite3_get_autocommit(self->_db)) [self exec:@"ROLLBACK"];
     });
     return ok;
+}
+
+static int SeafRejectCommit(void *unused)
+{
+    return 1;
+}
+
+- (void)setCommitsFailForTesting:(BOOL)fail
+{
+    if (!_db) return;
+    dispatch_sync(_queue, ^{
+        sqlite3_commit_hook(self->_db, fail ? SeafRejectCommit : NULL, NULL);
+    });
 }
 
 - (void)read:(void (^)(void))block
@@ -217,6 +242,7 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
     sqlite3_bind_double(stmt, 30, r.updatedAt);
     BindText(stmt, 31, r.entry);
     BindText(stmt, 32, windows);
+    sqlite3_bind_int64(stmt, 33, r.finalSends);
 }
 
 - (SeafResumableUploadRecord *)recordFromStatement:(sqlite3_stmt *)stmt
@@ -271,6 +297,7 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
             r.probeWindows = list;
         }
     }
+    r.finalSends = (NSInteger)sqlite3_column_int64(stmt, 32);
     return r;
 }
 
@@ -364,6 +391,13 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
 - (SeafResumableClaim)insertAttempt:(SeafResumableUploadRecord *)record
                            replaced:(NSArray<SeafResumableUploadRecord *> **)replaced
 {
+    return [self insertAttempt:record budgetKey:nil replaced:replaced];
+}
+
+- (SeafResumableClaim)insertAttempt:(SeafResumableUploadRecord *)record
+                          budgetKey:(NSString *)budgetKey
+                           replaced:(NSArray<SeafResumableUploadRecord *> **)replaced
+{
     __block SeafResumableClaim result = SeafResumableClaimFailed;
     NSMutableArray *abandoned = [NSMutableArray array];
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
@@ -371,6 +405,15 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
     record.updatedAt = now;
     record.heartbeatAt = now;
     BOOL ok = [self write:^BOOL{
+        if (budgetKey.length > 0) {
+            NSTimeInterval next = 0;
+            NSInteger failures = [self budgetFailuresForTaskId:record.taskId contentKey:budgetKey nextAllowedAt:&next];
+            if ([SeafResumableUploadPolicy rebuildDecisionWithFailures:failures nextAllowedAt:next now:now retryAfter:NULL]
+                != SeafResumableRebuildAllowed) {
+                result = SeafResumableClaimBudgetBlocked;
+                return NO;
+            }
+        }
         NSArray *conflicts = [self selectWhere:@"state IN (0,1,2,3) AND (task_id = ? OR target_key = ?)" bind:^(sqlite3_stmt *stmt) {
             BindText(stmt, 1, record.taskId);
             BindText(stmt, 2, record.targetKey);
@@ -406,12 +449,22 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
 
 - (SeafResumableClaim)claimAttempt:(NSString *)attemptId runToken:(NSString *)runToken
 {
+    return [self claimAttempt:attemptId runToken:runToken current:NULL];
+}
+
+- (SeafResumableClaim)claimAttempt:(NSString *)attemptId
+                          runToken:(NSString *)runToken
+                           current:(SeafResumableUploadRecord **)current
+{
     __block SeafResumableClaim result = SeafResumableClaimFailed;
+    __block SeafResumableUploadRecord *found = nil;
+    __block BOOL updated = NO;
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-    [self write:^BOOL{
+    BOOL committed = [self write:^BOOL{
         SeafResumableUploadRecord *r = [self selectWhere:@"attempt_id = ?" bind:^(sqlite3_stmt *stmt) {
             BindText(stmt, 1, attemptId);
         }].firstObject;
+        found = r;
         if (!r || !r.isActive) { result = SeafResumableClaimGone; return NO; }
         if ([self isLive:r now:now] && ![r.runToken isEqualToString:runToken]) { result = SeafResumableClaimBusy; return NO; }
         sqlite3_stmt *stmt = [self prepare:@"UPDATE attempts SET run_token = ?, heartbeat_at = ?, updated_at = ? WHERE attempt_id = ?"];
@@ -420,22 +473,35 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
         sqlite3_bind_double(stmt, 2, now);
         sqlite3_bind_double(stmt, 3, now);
         BindText(stmt, 4, attemptId);
-        BOOL ok = [self step:stmt] == SQLITE_DONE;
+        updated = [self step:stmt] == SQLITE_DONE;
         sqlite3_finalize(stmt);
-        if (ok) result = SeafResumableClaimGranted;
-        return ok;
+        return updated;
     }];
+    // Granted only once the claim is committed (PR #564 review).
+    if (updated && committed) {
+        result = SeafResumableClaimGranted;
+        found.runToken = runToken;
+        found.heartbeatAt = now;
+        found.updatedAt = now;
+    }
+    if (current) *current = found;
     return result;
 }
 
 - (BOOL)saveRecord:(SeafResumableUploadRecord *)record
 {
+    return [self saveRecord:record storeFailed:NULL];
+}
+
+- (BOOL)saveRecord:(SeafResumableUploadRecord *)record storeFailed:(BOOL *)storeFailed
+{
+    if (storeFailed) *storeFailed = NO;
     if (record.runToken.length == 0) return NO;
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     record.updatedAt = now;
     record.heartbeatAt = now;
     __block BOOL changed = NO;
-    [self write:^BOOL{
+    BOOL committed = [self write:^BOOL{
         // UPDATE rather than REPLACE: REPLACE would silently delete any other
         // row that collides with the partial unique indexes.
         NSMutableArray *assignments = [NSMutableArray array];
@@ -456,13 +522,23 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
         sqlite3_finalize(stmt);
         return ok;
     }];
+    if (!committed) {
+        if (storeFailed) *storeFailed = YES;
+        return NO;
+    }
     return changed;
 }
 
 - (BOOL)heartbeatAttempt:(NSString *)attemptId runToken:(NSString *)runToken
 {
+    return [self heartbeatAttempt:attemptId runToken:runToken storeFailed:NULL];
+}
+
+- (BOOL)heartbeatAttempt:(NSString *)attemptId runToken:(NSString *)runToken storeFailed:(BOOL *)storeFailed
+{
+    if (storeFailed) *storeFailed = NO;
     __block BOOL changed = NO;
-    [self write:^BOOL{
+    BOOL committed = [self write:^BOOL{
         sqlite3_stmt *stmt = [self prepare:@"UPDATE attempts SET heartbeat_at = ? WHERE attempt_id = ? AND run_token = ?"];
         if (!stmt) return NO;
         sqlite3_bind_double(stmt, 1, [NSDate date].timeIntervalSince1970);
@@ -473,6 +549,10 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
         sqlite3_finalize(stmt);
         return ok;
     }];
+    if (!committed) {
+        if (storeFailed) *storeFailed = YES;
+        return NO;
+    }
     return changed;
 }
 
@@ -489,11 +569,50 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
     }];
 }
 
-- (void)abandonAttempt:(NSString *)attemptId reason:(NSString *)reason
+- (BOOL)abandonAttempt:(NSString *)attemptId
+                reason:(NSString *)reason
+              runToken:(NSString *)runToken
+           storeFailed:(BOOL *)storeFailed
 {
-    [self write:^BOOL{
-        return [self updateState:SeafResumableStateAbandoned reason:reason forAttempt:attemptId];
+    if (storeFailed) *storeFailed = NO;
+    if (runToken.length == 0) return NO;
+    __block BOOL changed = NO;
+    BOOL committed = [self write:^BOOL{
+        sqlite3_stmt *stmt = [self prepare:@"UPDATE attempts SET state = ?, reason = ?, run_token = NULL, updated_at = ? "
+                                            "WHERE attempt_id = ? AND run_token = ? AND state IN (0,1,2,3)"];
+        if (!stmt) return NO;
+        sqlite3_bind_int(stmt, 1, (int)SeafResumableStateAbandoned);
+        BindText(stmt, 2, reason);
+        sqlite3_bind_double(stmt, 3, [NSDate date].timeIntervalSince1970);
+        BindText(stmt, 4, attemptId);
+        BindText(stmt, 5, runToken);
+        BOOL ok = [self step:stmt] == SQLITE_DONE;
+        changed = ok && sqlite3_changes(self->_db) > 0;
+        sqlite3_finalize(stmt);
+        return ok;
     }];
+    if (!committed) {
+        if (storeFailed) *storeFailed = YES;
+        return NO;
+    }
+    return changed;
+}
+
+- (BOOL)abandonAttemptIfStillAbandonable:(NSString *)attemptId reason:(NSString *)reason now:(NSTimeInterval)now
+{
+    __block BOOL abandoned = NO;
+    BOOL committed = [self write:^BOOL{
+        SeafResumableUploadRecord *r = [self selectWhere:@"attempt_id = ?" bind:^(sqlite3_stmt *stmt) {
+            BindText(stmt, 1, attemptId);
+        }].firstObject;
+        if (!r) return NO;
+        // The sweeper's own rule, on the row as it is now (PR #564 review).
+        BOOL live = [self isLive:r now:now];
+        if ([SeafResumableUploadPolicy sweepActionForRecord:r live:live now:now reason:NULL] != SeafResumableSweepAbandon) return NO;
+        abandoned = [self updateState:SeafResumableStateAbandoned reason:reason forAttempt:attemptId];
+        return abandoned;
+    }];
+    return committed && abandoned;
 }
 
 - (void)deleteAttempt:(NSString *)attemptId
@@ -554,7 +673,8 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
     [self write:^BOOL{
         for (NSString *sql in @[@"DELETE FROM attempts WHERE account = ?",
                                 @"DELETE FROM tombstones WHERE account = ?",
-                                @"DELETE FROM account_flags WHERE account = ?"]) {
+                                @"DELETE FROM account_flags WHERE account = ?",
+                                @"DELETE FROM rebuild_budget WHERE account = ?"]) {
             sqlite3_stmt *stmt = [self prepare:sql];
             if (!stmt) return NO;
             BindText(stmt, 1, account);
@@ -719,6 +839,233 @@ static NSString *ColumnText(sqlite3_stmt *stmt, int idx)
         return ok;
     }];
     return count;
+}
+
+#pragma mark - Rebuild budget (hardening plan §3.1)
+
+/// Inside a read or write block.
+- (NSInteger)budgetFailuresForTaskId:(NSString *)taskId contentKey:(NSString *)contentKey nextAllowedAt:(NSTimeInterval *)nextAllowedAt
+{
+    NSInteger failures = 0;
+    NSTimeInterval next = 0;
+    sqlite3_stmt *stmt = [self prepare:@"SELECT failures, next_allowed_at FROM rebuild_budget WHERE task_id = ? AND content_key = ?"];
+    if (stmt) {
+        BindText(stmt, 1, taskId);
+        BindText(stmt, 2, contentKey);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            failures = (NSInteger)sqlite3_column_int64(stmt, 0);
+            next = sqlite3_column_double(stmt, 1);
+        }
+        sqlite3_finalize(stmt);
+    }
+    if (nextAllowedAt) *nextAllowedAt = next;
+    return failures;
+}
+
+/// Inside a write block: one more failed commit; returns the new count, -1 on error.
+- (NSInteger)incrementBudgetForTaskId:(NSString *)taskId contentKey:(NSString *)contentKey account:(NSString *)account
+                                delay:(NSTimeInterval (^)(NSInteger failures))delay
+{
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSInteger failures = [self budgetFailuresForTaskId:taskId contentKey:contentKey nextAllowedAt:NULL] + 1;
+    sqlite3_stmt *stmt = [self prepare:@"INSERT OR REPLACE INTO rebuild_budget (task_id, content_key, account, failures, "
+                                        "next_allowed_at, updated_at) VALUES (?,?,?,?,?,?)"];
+    if (!stmt) return -1;
+    BindText(stmt, 1, taskId);
+    BindText(stmt, 2, contentKey);
+    BindText(stmt, 3, account);
+    sqlite3_bind_int64(stmt, 4, failures);
+    sqlite3_bind_double(stmt, 5, now + delay(failures));
+    sqlite3_bind_double(stmt, 6, now);
+    BOOL ok = [self step:stmt] == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    return ok ? failures : -1;
+}
+
+- (NSInteger)rebuildFailuresForTaskId:(NSString *)taskId contentKey:(NSString *)contentKey
+                        nextAllowedAt:(NSTimeInterval *)nextAllowedAt
+{
+    __block NSInteger failures = 0;
+    __block NSTimeInterval next = 0;
+    [self read:^{
+        failures = [self budgetFailuresForTaskId:taskId contentKey:contentKey nextAllowedAt:&next];
+    }];
+    if (nextAllowedAt) *nextAllowedAt = next;
+    return failures;
+}
+
+- (NSInteger)noteRebuildFailureForTaskId:(NSString *)taskId contentKey:(NSString *)contentKey account:(NSString *)account
+                                   delay:(NSTimeInterval (^)(NSInteger failures))delay
+{
+    __block NSInteger failures = 0;
+    [self write:^BOOL{
+        failures = [self incrementBudgetForTaskId:taskId contentKey:contentKey account:account delay:delay];
+        return failures > 0;
+    }];
+    return MAX(failures, 0);
+}
+
+- (NSInteger)abandonFailedCommit:(SeafResumableUploadRecord *)record
+                          reason:(NSString *)reason
+                  tombstoneUntil:(NSTimeInterval)tombstoneUntil
+                      contentKey:(NSString *)contentKey
+                           delay:(NSTimeInterval (^)(NSInteger failures))delay
+{
+    __block NSInteger failures = -1;
+    if (record.runToken.length == 0) return 0;
+    BOOL ok = [self write:^BOOL{
+        // Only while this execution still owns the active attempt: a second call,
+        // or another process that took it over, changes and counts nothing.
+        sqlite3_stmt *upd = [self prepare:@"UPDATE attempts SET state = 5, reason = ?, run_token = NULL, updated_at = ? "
+                                           "WHERE attempt_id = ? AND run_token = ? AND state IN (0,1,2,3)"];
+        if (!upd) return NO;
+        BindText(upd, 1, reason);
+        sqlite3_bind_double(upd, 2, [NSDate date].timeIntervalSince1970);
+        BindText(upd, 3, record.attemptId);
+        BindText(upd, 4, record.runToken);
+        BOOL stepped = [self step:upd] == SQLITE_DONE;
+        int changes = sqlite3_changes(self->_db);
+        sqlite3_finalize(upd);
+        if (!stepped) return NO;
+        if (changes == 0) {
+            failures = 0;
+            return YES;
+        }
+        if (tombstoneUntil > 0) {
+            sqlite3_stmt *tomb = [self prepare:@"INSERT OR REPLACE INTO tombstones (account, repo_id, parent_dir, staging_name, check_until) VALUES (?,?,?,?,?)"];
+            if (!tomb) return NO;
+            BindText(tomb, 1, record.account);
+            BindText(tomb, 2, record.repoId);
+            BindText(tomb, 3, record.parentDir);
+            BindText(tomb, 4, record.stagingName);
+            sqlite3_bind_double(tomb, 5, tombstoneUntil);
+            BOOL tombOk = [self step:tomb] == SQLITE_DONE;
+            sqlite3_finalize(tomb);
+            if (!tombOk) return NO;
+        }
+        failures = [self incrementBudgetForTaskId:record.taskId contentKey:contentKey account:record.account delay:delay];
+        return failures > 0;
+    }];
+    return ok ? failures : -1;
+}
+
+#pragma mark - Upload gate
+
+- (SeafResumableRebuildDecision)uploadDecisionForAccount:(NSString *)account
+                                                  taskId:(NSString *)taskId
+                                              contentKey:(NSString *)contentKey
+                                              retryAfter:(NSTimeInterval *)retryAfter
+{
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval cooldown = account.length > 0 ? [self throttledUntilForAccount:account streak:NULL] - now : 0;
+    NSTimeInterval next = 0, wait = 0;
+    NSInteger failures = taskId.length > 0 && contentKey.length > 0
+        ? [self rebuildFailuresForTaskId:taskId contentKey:contentKey nextAllowedAt:&next] : 0;
+    SeafResumableRebuildDecision decision = [SeafResumableUploadPolicy rebuildDecisionWithFailures:failures nextAllowedAt:next
+                                                                                                now:now retryAfter:&wait];
+    if (decision == SeafResumableRebuildExhausted) return decision;
+    wait = MAX(decision == SeafResumableRebuildWait ? wait : 0, cooldown);
+    if (wait > 0) {
+        if (retryAfter) *retryAfter = ceil(wait);
+        return SeafResumableRebuildWait;
+    }
+    return SeafResumableRebuildAllowed;
+}
+
+- (void)clearRebuildBudgetForTaskId:(NSString *)taskId
+{
+    if (taskId.length == 0) return;
+    [self write:^BOOL{
+        sqlite3_stmt *stmt = [self prepare:@"DELETE FROM rebuild_budget WHERE task_id = ?"];
+        if (!stmt) return NO;
+        BindText(stmt, 1, taskId);
+        BOOL ok = [self step:stmt] == SQLITE_DONE;
+        sqlite3_finalize(stmt);
+        return ok;
+    }];
+}
+
+- (void)pruneRebuildBudgetOlderThan:(NSTimeInterval)age
+{
+    NSTimeInterval cutoff = [NSDate date].timeIntervalSince1970 - age;
+    [self write:^BOOL{
+        sqlite3_stmt *stmt = [self prepare:@"DELETE FROM rebuild_budget WHERE updated_at < ?"];
+        if (!stmt) return NO;
+        sqlite3_bind_double(stmt, 1, cutoff);
+        BOOL ok = [self step:stmt] == SQLITE_DONE;
+        sqlite3_finalize(stmt);
+        return ok;
+    }];
+}
+
+#pragma mark - Account cooldown (hardening plan §3.4)
+
+- (NSTimeInterval)throttledUntilForAccount:(NSString *)account streak:(NSInteger *)streak
+{
+    __block NSTimeInterval until = 0;
+    __block NSInteger count = 0;
+    [self read:^{
+        sqlite3_stmt *stmt = [self prepare:@"SELECT throttled_until, throttle_streak FROM account_flags WHERE account = ?"];
+        if (!stmt) return;
+        BindText(stmt, 1, account);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            until = sqlite3_column_double(stmt, 0);
+            count = (NSInteger)sqlite3_column_int64(stmt, 1);
+        }
+        sqlite3_finalize(stmt);
+    }];
+    if (streak) *streak = count;
+    return until;
+}
+
+- (NSTimeInterval)noteThrottledForAccount:(NSString *)account
+                                    delay:(NSTimeInterval (^)(NSInteger streak))delay
+{
+    __block NSTimeInterval until = 0;
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    [self write:^BOOL{
+        sqlite3_stmt *ins = [self prepare:@"INSERT OR IGNORE INTO account_flags (account) VALUES (?)"];
+        if (!ins) return NO;
+        BindText(ins, 1, account);
+        BOOL ok = [self step:ins] == SQLITE_DONE;
+        sqlite3_finalize(ins);
+        if (!ok) return NO;
+        sqlite3_stmt *sel = [self prepare:@"SELECT throttle_streak FROM account_flags WHERE account = ?"];
+        if (!sel) return NO;
+        BindText(sel, 1, account);
+        NSInteger streak = sqlite3_step(sel) == SQLITE_ROW ? (NSInteger)sqlite3_column_int64(sel, 0) : 0;
+        sqlite3_finalize(sel);
+        streak += 1;
+        // MAX: a shorter Retry-After that arrives later never shortens a cooldown already written.
+        sqlite3_stmt *upd = [self prepare:@"UPDATE account_flags SET throttled_until = MAX(throttled_until, ?1), "
+                                           "throttle_streak = ?2 WHERE account = ?3"];
+        if (!upd) return NO;
+        sqlite3_bind_double(upd, 1, now + delay(streak));
+        sqlite3_bind_int64(upd, 2, streak);
+        BindText(upd, 3, account);
+        ok = [self step:upd] == SQLITE_DONE;
+        sqlite3_finalize(upd);
+        if (!ok) return NO;
+        sqlite3_stmt *res = [self prepare:@"SELECT throttled_until FROM account_flags WHERE account = ?"];
+        if (!res) return NO;
+        BindText(res, 1, account);
+        if (sqlite3_step(res) == SQLITE_ROW) until = sqlite3_column_double(res, 0);
+        sqlite3_finalize(res);
+        return YES;
+    }];
+    return until;
+}
+
+- (void)clearThrottleStreakForAccount:(NSString *)account
+{
+    [self write:^BOOL{
+        sqlite3_stmt *stmt = [self prepare:@"UPDATE account_flags SET throttle_streak = 0 WHERE account = ? AND throttle_streak > 0"];
+        if (!stmt) return NO;
+        BindText(stmt, 1, account);
+        BOOL ok = [self step:stmt] == SQLITE_DONE;
+        sqlite3_finalize(stmt);
+        return ok;
+    }];
 }
 
 @end

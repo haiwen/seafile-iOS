@@ -24,6 +24,9 @@ static const NSUInteger kConcurrentReads = 4;
     BOOL _mismatch;
     BOOL _unsupported;
     BOOL _failed;
+    BOOL _throttled;
+    /// A read came back as a real range; until then one read at a time (hardening plan §3.10).
+    BOOL _rangeConfirmed;
     BOOL _done;
     NSError *_error;
     NSMutableArray<NSURLSessionTask *> *_tasks;
@@ -63,6 +66,7 @@ static const NSUInteger kConcurrentReads = 4;
                     self->_error = error;
                     if ([SeafResumableUploadPolicy isCancellationError:error]) [self finish:SeafResumableVerifyCancelled];
                     else if (status == 404) [self finish:SeafResumableVerifyGone];
+                    else if (status == 429) [self finish:SeafResumableVerifyThrottled];
                     else [self finish:SeafResumableVerifyTransient];
                     return;
                 }
@@ -96,11 +100,12 @@ static const NSUInteger kConcurrentReads = 4;
 - (void)pump
 {
     if (_done) return;
-    if (_mismatch || _unsupported || _failed) {
+    if (_mismatch || _unsupported || _failed || _throttled) {
         // Wait for the reads in flight so nothing outlives the result.
         if (_pending > 0) return;
         [self finish:_mismatch ? SeafResumableVerifyMismatch
-                    : _unsupported ? SeafResumableVerifyRangeUnsupported : SeafResumableVerifyTransient];
+                    : _unsupported ? SeafResumableVerifyRangeUnsupported
+                    : _throttled ? SeafResumableVerifyThrottled : SeafResumableVerifyTransient];
         return;
     }
     if (_next >= _windows.count) {
@@ -110,7 +115,8 @@ static const NSUInteger kConcurrentReads = 4;
     SeafConnection *conn = _connection;
     NSString *url = _url;
     dispatch_queue_t queue = _queue;
-    while (_pending < kConcurrentReads && _next < _windows.count) {
+    NSUInteger concurrent = _rangeConfirmed ? kConcurrentReads : 1;
+    while (_pending < concurrent && _next < _windows.count) {
         SeafProbeWindow *w = _windows[_next++];
         _pending++;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -122,9 +128,12 @@ static const NSUInteger kConcurrentReads = 4;
                     if (self->_done) return;
                     self->_pending--;
                     if (status == 206 && data.length == w.length) {
+                        self->_rangeConfirmed = YES;
                         if (![w matchesData:data]) self->_mismatch = YES;
                     } else if (status == 200) {
                         self->_unsupported = YES;
+                    } else if (status == 429) {
+                        self->_throttled = YES;
                     } else {
                         // Includes a short 206: the read broke off, not the file.
                         self->_failed = YES;

@@ -21,11 +21,56 @@ static const NSTimeInterval kHeartbeatInterval = 30;
 static const NSTimeInterval kBusyWaitInterval = 30;
 static const NSTimeInterval kBusyWaitLimit = 10 * 60;
 static const NSTimeInterval kFinalFirstWait = 30;
-static const NSTimeInterval kFinalPollInterval = 10;
-static const NSTimeInterval kFinalConfirmLimit = 10 * 60;
+/// Past the 600 s after which a final segment may be resent, so that with the
+/// polls backing off to 60 s a resend can still happen in the same execution.
+static const NSTimeInterval kFinalConfirmLimit = 11 * 60;
 static const NSUInteger kProbeWindowLength = 64;
 static const NSInteger kMaxNewAttemptsPerRun = 2;
 static const NSTimeInterval kTombstoneTTL = 24 * 3600;
+
+/// How much faster waits on the order of minutes run: the Debug fault `time-scale=N`, else 1.
+static double SeafTimeScale(void)
+{
+#if DEBUG
+    return [SeafResumableFaults timeScale];
+#else
+    return 1;
+#endif
+}
+
+static NSTimeInterval SeafScaled(NSTimeInterval seconds)
+{
+    return seconds / SeafTimeScale();
+}
+
+#if DEBUG
+/// Faults `mutate-after` and `tail-swap` (hardening plan §5): overwrite `length`
+/// bytes of the source at `offset`, keeping its size. In place keeps the inode
+/// (the modification time moves); otherwise the file is replaced by a changed
+/// copy with a new inode and the old modification time.
+static void SeafFaultRewriteSource(NSString *path, long long offset, NSUInteger length, BOOL inPlace)
+{
+    NSMutableData *noise = [NSMutableData dataWithLength:length];
+    arc4random_buf(noise.mutableBytes, length);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *target = path;
+    NSDate *mtime = [[fm attributesOfItemAtPath:path error:nil] fileModificationDate];
+    if (!inPlace) {
+        target = [path stringByAppendingString:@".fault"];
+        [fm removeItemAtPath:target error:nil];
+        if (![fm copyItemAtPath:path toPath:target error:nil]) return;
+    }
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:target];
+    [fh seekToFileOffset:(unsigned long long)offset];
+    [fh writeData:noise];
+    [fh closeFile];
+    if (!inPlace) {
+        if (mtime) [fm setAttributes:@{NSFileModificationDate: mtime} ofItemAtPath:target error:nil];
+        rename(target.fileSystemRepresentation, path.fileSystemRepresentation);
+    }
+    NSLog(@"[ResumableUpload] fault rewrote %lu bytes at %lld of %@", (unsigned long)length, offset, path.lastPathComponent);
+}
+#endif
 
 @interface SeafResumableUploadSession ()
 @property (nonatomic, copy) SeafResumableCompletion completion;
@@ -56,11 +101,24 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     NSString *_serverDate;
     BOOL _finished;
     BOOL _cancelled;
+    /// The start block has run; a cancel before it only marks the session (-cancel).
+    BOOL _started;
     NSInteger _failures;
     NSInteger _newAttempts;
     NSInteger _renameRetries;
     NSDate *_busySince;
     NSDate *_finalConfirmSince;
+    /// Polls of the current final-segment confirmation; sets the next interval (hardening plan §3.2).
+    NSInteger _finalPolls;
+    /// Final-segment resends in this execution (hardening plan §3.2).
+    NSInteger _finalResends;
+    /// An overwriting task found its target absent once; waiting does not ask again (hardening plan §3.3).
+    BOOL _targetChecked;
+    /// Seconds a retryable end asks the caller to wait (cooldown, rebuild budget); 0 when none.
+    NSTimeInterval _retryAfter;
+    /// The attempt given up last, for the log line when the session ends without a record.
+    NSString *_abandonedAttemptId;
+    long long _abandonedOffset;
 
     SeafResumableUploadVerifier *_verifier;
 
@@ -129,12 +187,26 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 {
     self.completion = completion;
     dispatch_async(_queue, ^{
+        if (self->_finished) return;
+        self->_started = YES;
+        // Cancelled between being handed to its operation and getting here:
+        // nothing is claimed or sent (PR #564 review).
+        if (self->_cancelled) {
+            [self finishCancelled];
+            return;
+        }
         self->_store = [SeafResumableUploadStore sharedStore];
         if (!self->_store || !self->_connection || self->_taskId.length == 0) {
             [self finishFallback:@"no-store"];
             return;
         }
         self->_runToken = [self->_store makeRunToken];
+        // During the account's cooldown not even the query goes out (hardening plan §3.4).
+        if ([self cooldownLeft] > 0) {
+            [self finishThrottled:@"cooldown"];
+            return;
+        }
+        if ([self sourceSizeChanged]) return;
         [self recover];
     });
 }
@@ -144,6 +216,8 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     dispatch_async(_queue, ^{
         if (self->_finished) return;
         self->_cancelled = YES;
+        // Not started yet: the start block ends it, once the completion is in place.
+        if (!self->_started) return;
         [self->_currentTask cancel];
         [self finishCancelled];
     });
@@ -200,13 +274,23 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     return [[SeafStorage.sharedObject.rootPath stringByAppendingPathComponent:@"upload-chunks"] stringByAppendingPathComponent:_runToken];
 }
 
-/// Persists the record; NO means another execution owns the attempt now.
+/// Why the session cannot go on with its record: the store failed, or another
+/// execution owns the attempt now. Either way it stops; nothing is sent
+/// without the record behind it (PR #564 review).
+- (void)finishLostRecord:(BOOL)storeFailed
+{
+    Warning("Resumable upload %@: %@ attempt %@", _targetName,
+            storeFailed ? @"the store could not write" : @"another execution owns", _record.attemptId);
+    [self finishWithOutcome:SeafResumableOutcomeRetryable reason:storeFailed ? @"store-failed" : @"lost-ownership" error:nil];
+}
+
+/// Persists the record; NO when it is not committed, the session has then ended.
 - (BOOL)save
 {
     _record.runToken = _runToken;
-    if ([_store saveRecord:_record]) return YES;
-    Warning("Resumable upload %@ lost its attempt %@", _targetName, _record.attemptId);
-    [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"lost-ownership" error:nil];
+    BOOL storeFailed = NO;
+    if ([_store saveRecord:_record storeFailed:&storeFailed]) return YES;
+    [self finishLostRecord:storeFailed];
     return NO;
 }
 
@@ -228,9 +312,10 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     dispatch_source_set_event_handler(_heartbeat, ^{
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf || strongSelf->_finished || !strongSelf->_record) return;
-        if (![strongSelf->_store heartbeatAttempt:strongSelf->_record.attemptId runToken:strongSelf->_runToken]) {
+        BOOL storeFailed = NO;
+        if (![strongSelf->_store heartbeatAttempt:strongSelf->_record.attemptId runToken:strongSelf->_runToken storeFailed:&storeFailed]) {
             [strongSelf->_currentTask cancel];
-            [strongSelf finishWithOutcome:SeafResumableOutcomeRetryable reason:@"lost-ownership" error:nil];
+            [strongSelf finishLostRecord:storeFailed];
         }
     });
     dispatch_resume(_heartbeat);
@@ -252,12 +337,19 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     return [NSError errorWithDomain:SeafResumableErrorDomain code:code userInfo:info];
 }
 
-- (void)deleteRemoteFileNamed:(NSString *)name
+/// Deletes `name` in the record's own folder, and only when it is the record's
+/// staging name or the server's auto-renamed form of it; anything else is
+/// someone's file and is left alone (hardening plan §3.9).
+- (void)deleteStagingOfRecord:(SeafResumableUploadRecord *)record name:(NSString *)name
 {
-    if (name.length == 0) return;
+    if (name.length == 0 || !record) return;
+    if (![SeafResumableUploadPolicy isCommittedName:name forStagingName:record.stagingName]) {
+        Warning("[ResumableUpload] not deleting %@: not the staging file of attempt %@", name, record.attemptId);
+        return;
+    }
     SeafConnection *conn = _connection;
-    NSString *path = [_parentDir stringByAppendingPathComponent:name];
-    NSString *repoId = _repoId;
+    NSString *path = [record.parentDir stringByAppendingPathComponent:name];
+    NSString *repoId = record.repoId;
     dispatch_async(dispatch_get_main_queue(), ^{
         [conn resumable_deleteFileInRepo:repoId path:path completion:^(NSInteger status, NSError *error) {
             if (error && status != 404) Warning("Cannot delete staging file %@: %ld %@", path, (long)status, error);
@@ -265,19 +357,35 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     });
 }
 
-/// Abandons the current attempt. A staging file that may exist is deleted now if
-/// possible; the sweeper retries otherwise (plan §9).
-- (void)abandonRecord:(NSString *)reason
+/// Abandons the current attempt, only while this execution still owns it. A
+/// staging file that may exist is deleted now if possible; the sweeper retries
+/// otherwise (plan §9). NO when the attempt is not this execution's any more
+/// (or the store failed): the session has then ended, and the attempt and its
+/// staging file are left to whoever owns it (PR #564 review).
+- (BOOL)abandonRecord:(NSString *)reason
 {
-    if (!_record) return;
-    if (_record.stagingCommitted) [self deleteRemoteFileNamed:_record.committedName ?: _record.stagingName];
+    BOOL storeFailed = NO;
+    if ([self tryAbandonRecord:reason storeFailed:&storeFailed]) return YES;
+    [self finishLostRecord:storeFailed];
+    return NO;
+}
+
+/// The same without ending the session on a refusal; nothing changes then.
+- (BOOL)tryAbandonRecord:(NSString *)reason storeFailed:(BOOL *)storeFailed
+{
+    if (!_record) return YES;
+    if (![_store abandonAttempt:_record.attemptId reason:reason runToken:_runToken storeFailed:storeFailed]) return NO;
+    if (_record.stagingCommitted) [self deleteStagingOfRecord:_record name:_record.committedName ?: _record.stagingName];
     if (_record.state == SeafResumableStateFinalPending) {
-        // The final segment may still commit the staging name later (old servers): watch for it.
-        [_store addTombstoneForAccount:[self account] repoId:_repoId parentDir:_parentDir
+        // The final segment may still commit the staging name later (old servers): watch for it,
+        // where the record put it (hardening plan §3.5).
+        [_store addTombstoneForAccount:_record.account repoId:_record.repoId parentDir:_record.parentDir
                            stagingName:_record.stagingName checkUntil:[NSDate date].timeIntervalSince1970 + kTombstoneTTL];
     }
-    [_store abandonAttempt:_record.attemptId reason:reason];
     _record.state = SeafResumableStateAbandoned;
+    _abandonedAttemptId = _record.attemptId;
+    _abandonedOffset = _record.confirmedOffset;
+    return YES;
 }
 
 #pragma mark - Finishing
@@ -308,15 +416,19 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     static NSArray *names;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ names = @[@"success", @"fallback", @"retryable", @"terminal", @"cancelled"]; });
-    Info("[ResumableUpload] task=%@ attempt=%@ entry=%@ size=%lld probe=%@ start=%lld resumed=%d end=%lld result=%@ reason=%@",
-         _taskId, _record.attemptId ?: @"-", _entry, _fileSize, _probe, _startOffset, _startOffset > 0,
-         _record ? _record.confirmedOffset : 0, names[outcome], _reason ?: @"-");
+    Info("[ResumableUpload] task=%@ attempt=%@ entry=%@ size=%lld probe=%@ start=%lld resumed=%d end=%lld result=%@ reason=%@ published=%@",
+         _taskId, _record.attemptId ?: _abandonedAttemptId ?: @"-", _entry, _fileSize, _probe, _startOffset, _startOffset > 0,
+         _record ? _record.confirmedOffset : _abandonedOffset, names[outcome], _reason ?: @"-",
+         outcome == SeafResumableOutcomeSuccess ? (_record.finalName ?: @"-") : @"-");
 
     SeafResumableCompletion completion = self.completion;
     self.completion = nil;
     NSString *serverDate = _serverDate;
-    if (!error && outcome == SeafResumableOutcomeRetryable) {
-        error = [self errorWithCode:SeafResumableErrorRetryable status:0 message:@"The upload was interrupted"];
+    if (outcome == SeafResumableOutcomeRetryable && (!error || _retryAfter > 0)) {
+        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObject:@"The upload was interrupted" forKey:NSLocalizedDescriptionKey];
+        if (_retryAfter > 0) info[SeafResumableRetryAfterKey] = @(_retryAfter);
+        if (error) info[NSUnderlyingErrorKey] = error;
+        error = [NSError errorWithDomain:SeafResumableErrorDomain code:SeafResumableErrorRetryable userInfo:info];
     }
     if (!error && outcome == SeafResumableOutcomeCancelled) {
         error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled
@@ -329,13 +441,14 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 
 - (void)finishFallback:(NSString *)reason
 {
-    if (_record.isActive) [self abandonRecord:reason];
+    // Not ours any more: no single-request upload next to the owner's.
+    if (_record.isActive && ![self abandonRecord:reason]) return;
     [self finishWithOutcome:SeafResumableOutcomeFallback reason:reason error:nil];
 }
 
 - (void)finishTerminal:(NSInteger)status reason:(NSString *)reason
 {
-    if (_record.isActive) [self abandonRecord:reason];
+    if (_record.isActive && ![self abandonRecord:reason]) return;
     NSString *message = status == 443 ? @"Out of quota" : status == 442 ? @"File too large" : @"Upload failed";
     [self finishWithOutcome:SeafResumableOutcomeTerminal reason:reason
                       error:[self errorWithCode:SeafResumableErrorTerminal status:status message:message]];
@@ -345,11 +458,135 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 {
     BOOL byUser = self.userCancelled && self.userCancelled();
     if (byUser && _record.isActive) {
-        [self abandonRecord:@"user-cancelled"];
+        // Removing tasks usually closes their attempts first (abandonTaskIds);
+        // a refusal here then means it is done already, and the cancel stands.
+        [self tryAbandonRecord:@"user-cancelled" storeFailed:NULL];
     }
     // Logged apart from a cancel by the system (network loss, suspension), which keeps the attempt.
     NSString *reason = byUser ? @"user-cancelled" : (_reason ?: _waitReason ?: @"cancelled");
     [self finishWithOutcome:SeafResumableOutcomeCancelled reason:reason error:nil];
+}
+
+#pragma mark - Cooldown, budgets (hardening plan §3.1, §3.4)
+
+- (NSTimeInterval)cooldownLeft
+{
+    NSString *account = [self account];
+    if (account.length == 0) return 0;
+    return [_store throttledUntilForAccount:account streak:NULL] - [NSDate date].timeIntervalSince1970;
+}
+
+/// A 429, or the account's cooldown: the record stays as it is and the caller
+/// waits out the cooldown.
+- (void)finishThrottled:(NSString *)reason
+{
+    _retryAfter = MAX(ceil([self cooldownLeft]), 5);
+    [self finishWithOutcome:SeafResumableOutcomeRetryable reason:reason error:nil];
+}
+
+/// 429 and 401 end the execution and keep the record; YES when `status` was one of them.
+- (BOOL)finishIfThrottledOrUnauthorized:(NSInteger)status reason:(NSString *)reason
+{
+    switch ([SeafResumableUploadPolicy statusClassForStatus:status]) {
+        case SeafResumableStatusThrottled:
+            [self finishThrottled:[reason stringByAppendingString:@"-429"]];
+            return YES;
+        case SeafResumableStatusUnauthorized:
+            // The connection's login handling runs on the 401; the next execution resumes.
+            [self finishWithOutcome:SeafResumableOutcomeRetryable reason:[reason stringByAppendingString:@"-401"] error:nil];
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+- (NSString *)contentKey
+{
+    return [SeafResumableUploadPolicy contentKeyForFileSize:_fileSize lastModify:_lastModify chunkSize:SeafResumableChunkSize];
+}
+
+/// The server confirmedly did not keep a whole upload of this attempt: abandon it
+/// and count it against the task's rebuild budget. The next whole-file attempt
+/// waits (10 min, then 1 h); the third failure ends the task (hardening plan §3.1).
+- (void)commitFailed:(NSString *)reason
+{
+    // A staging file this attempt may still have goes first; it is ours and unpublished.
+    if (_record.stagingCommitted) [self deleteStagingOfRecord:_record name:_record.committedName ?: _record.stagingName];
+    // Abandon, tombstone and count in one transaction, so a process that dies in
+    // between cannot lose the count, and only while this execution owns the attempt.
+    NSTimeInterval tombstone = _record.state == SeafResumableStateFinalPending
+        ? [NSDate date].timeIntervalSince1970 + kTombstoneTTL : 0;
+    _record.runToken = _runToken;
+    NSInteger failures = [_store abandonFailedCommit:_record reason:reason tombstoneUntil:tombstone contentKey:[self contentKey]
+                                               delay:^NSTimeInterval(NSInteger count) {
+        return SeafScaled([SeafResumableUploadPolicy rebuildDelayAfterFailures:count]);
+    }];
+    _abandonedAttemptId = _record.attemptId;
+    _abandonedOffset = _record.confirmedOffset;
+    _record.state = SeafResumableStateAbandoned;
+    _record = nil;
+    _reason = reason;
+    if (failures == 0) {
+        // Another execution took the attempt over; it decides.
+        [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"lost-ownership" error:nil];
+        return;
+    }
+    if (failures < 0) {
+        [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"store-failed" error:nil];
+        return;
+    }
+    Warning("[ResumableUpload] %@: commit failed (%@), %ld of %ld", _targetName, reason, (long)failures,
+            (long)[SeafResumableUploadPolicy maxRebuildFailures]);
+    if (failures >= [SeafResumableUploadPolicy maxRebuildFailures]) {
+        [self finishTerminal:0 reason:@"commit-budget-exhausted"];
+        return;
+    }
+    _retryAfter = SeafScaled([SeafResumableUploadPolicy rebuildDelayAfterFailures:failures]);
+    [self finishWithOutcome:SeafResumableOutcomeRetryable reason:reason error:nil];
+}
+
+/// Ends the execution when the task's rebuild budget does not allow a new attempt
+/// now (waiting: retryable with `retryAfter`; exhausted: terminal). NO when it does.
+- (BOOL)finishForBudget
+{
+    NSTimeInterval nextAllowed = 0, wait = 0;
+    NSInteger failures = [_store rebuildFailuresForTaskId:_taskId contentKey:[self contentKey] nextAllowedAt:&nextAllowed];
+    switch ([SeafResumableUploadPolicy rebuildDecisionWithFailures:failures nextAllowedAt:nextAllowed
+                                                               now:[NSDate date].timeIntervalSince1970 retryAfter:&wait]) {
+        case SeafResumableRebuildExhausted:
+            [self finishTerminal:0 reason:@"commit-budget-exhausted"];
+            return YES;
+        case SeafResumableRebuildWait:
+            _retryAfter = MAX(ceil(wait), 1);
+            [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"rebuild-wait" error:nil];
+            return YES;
+        case SeafResumableRebuildAllowed:
+            return NO;
+    }
+    return NO;
+}
+
+/// The source file's size on disk is no longer the size this execution was
+/// given: the file changed under it. Sending on with the old size would publish
+/// a cut file, and a new attempt would take the old size too, so the execution
+/// ends (retryable, record kept); the caller reads the file's size again and the
+/// next execution checks the record against it (hardening review, P1). YES when
+/// it ended the execution.
+- (BOOL)sourceSizeChanged
+{
+    if (_finishOnly) return NO;
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:_localPath error:nil];
+    if (!attrs || (long long)attrs.fileSize == _fileSize) return NO;
+    Warning("[ResumableUpload] %@: source is %lld bytes now, this execution was given %lld",
+            _targetName, (long long)attrs.fileSize, _fileSize);
+    [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"source-changed" error:nil];
+    return YES;
+}
+
+/// Wait before the next poll of a final-segment confirmation: 10, 20, 40, then 60 s.
+- (NSTimeInterval)nextFinalPoll
+{
+    return [SeafResumableUploadPolicy finalPollIntervalAfter:_finalPolls++];
 }
 
 - (void)failTransient:(NSString *)reason then:(void (^)(void))retry
@@ -382,16 +619,25 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
         [self checkReceipt:existing];
         return;
     }
-    SeafResumableClaim claim = [_store claimAttempt:existing.attemptId runToken:_runToken];
+    // Another execution may move the attempt on and let it go between the read
+    // above and the claim: only what the claim itself found is gone on from
+    // (PR #564 review).
+    SeafResumableUploadRecord *current = nil;
+    SeafResumableClaim claim = [_store claimAttempt:existing.attemptId runToken:_runToken current:&current];
     if (claim == SeafResumableClaimBusy) {
         [self waitForOtherExecution];
         return;
     }
     if (claim != SeafResumableClaimGranted) {
+        // Published in that gap: its receipt, not a second upload.
+        if (current.state == SeafResumableStateDone) {
+            [self checkReceipt:current];
+            return;
+        }
         [self startNewAttempt];
         return;
     }
-    [self continueRecord:existing];
+    [self continueRecord:current];
 }
 
 /// The sweeper's attempt: finish it if it got far enough, otherwise leave it.
@@ -402,12 +648,20 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
         [self finishWithOutcome:SeafResumableOutcomeFallback reason:@"sweep-nothing" error:nil];
         return;
     }
-    SeafResumableClaim claim = [_store claimAttempt:existing.attemptId runToken:_runToken];
+    SeafResumableUploadRecord *current = nil;
+    SeafResumableClaim claim = [_store claimAttempt:existing.attemptId runToken:_runToken current:&current];
     if (claim != SeafResumableClaimGranted) {
         [self finishWithOutcome:SeafResumableOutcomeFallback reason:claim == SeafResumableClaimBusy ? @"busy" : @"sweep-nothing" error:nil];
         return;
     }
-    [self continueRecord:existing];
+    // Judged again on what the claim found: the task itself may have come back
+    // and taken it back to uploading in the meantime.
+    if (current.state == SeafResumableStateUploading) {
+        [_store releaseAttempt:current.attemptId runToken:_runToken];
+        [self finishWithOutcome:SeafResumableOutcomeFallback reason:@"sweep-nothing" error:nil];
+        return;
+    }
+    [self continueRecord:current];
 }
 
 - (void)continueRecord:(SeafResumableUploadRecord *)existing
@@ -416,6 +670,20 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     _record.runToken = _runToken;
     _waitReason = nil;
     [self startHeartbeat];
+    // The sweeper's session has no source; it goes by the record alone.
+    if (!_finishOnly) {
+        NSString *why = nil;
+        SeafResumableContentMatch match = [self matchRecord:_record reason:&why];
+        if (match == SeafResumableContentUnknown) {
+            [self finishWithOutcome:SeafResumableOutcomeRetryable reason:why error:nil];
+            return;
+        }
+        if (match == SeafResumableContentDifferent) {
+            [self supersedeRecord:why];
+            return;
+        }
+        if (![self save]) return;   // stores a new file identity
+    }
     // Past the segments nothing is queried, so the start offset is what the record confirmed.
     if (_record.state != SeafResumableStateUploading && _startOffset < 0) _startOffset = _record.confirmedOffset;
     switch (_record.state) {
@@ -437,7 +705,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 - (void)waitForOtherExecution
 {
     if (!_busySince) _busySince = [NSDate date];
-    if (-[_busySince timeIntervalSinceNow] > kBusyWaitLimit) {
+    if (-[_busySince timeIntervalSinceNow] > SeafScaled(kBusyWaitLimit)) {
         [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"busy" error:nil];
         return;
     }
@@ -445,22 +713,111 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     [self after:kBusyWaitInterval do:^{ [self recover]; }];
 }
 
-- (BOOL)contentSignatureMatches:(SeafResumableUploadRecord *)r
+/// The record against this execution's source and target (hardening plan §3.5).
+/// On `same` the record carries the file's identity now.
+- (SeafResumableContentMatch)matchRecord:(SeafResumableUploadRecord *)r reason:(NSString **)reason
 {
-    if (r.fileSize != _fileSize || r.chunkSize != SeafResumableChunkSize) return NO;
-    if (!((r.lastModify == nil && _lastModify == nil) || [r.lastModify isEqualToString:_lastModify])) return NO;
-    return YES;
+    BOOL sameTarget = [r.repoId isEqualToString:_repoId] && [r.parentDir isEqualToString:_parentDir]
+        && [[SeafResumableUploadPolicy normalizedName:r.targetName] isEqualToString:_targetName] && r.overwrite == _overwrite;
+    if (!sameTarget) {
+        if (reason) *reason = @"target-changed";
+        return SeafResumableContentDifferent;
+    }
+    NSString *identity = nil;
+    SeafResumableContentMatch match = [SeafChunkRequestBuilder compareFileAtPath:_localPath fileSize:_fileSize lastModify:_lastModify
+                                                                       toRecord:r reason:reason identity:&identity];
+    if (match == SeafResumableContentSame && identity) r.fileIdentity = identity;
+    return match;
+}
+
+/// The local file or the target is no longer what the record was uploading: close
+/// the record by its own state, then start over. Only this attempt's staging file
+/// is ever deleted; a file it already published stays (hardening plan §3.5).
+- (void)supersedeRecord:(NSString *)reason
+{
+    Info("[ResumableUpload] %@: attempt %@ (state %ld) superseded: %@", _targetName, _record.attemptId, (long)_record.state, reason);
+    if (_record.state == SeafResumableStateRenamePending) {
+        [self resolveSupersededRename:reason];
+        return;
+    }
+    // uploading: nothing committed; final_pending: tombstone; committed: staging deleted.
+    if (![self abandonRecord:reason]) return;
+    _record = nil;
+    _reason = reason;
+    [self startNewAttempt];
+}
+
+/// A rename of the old content was sent and not confirmed. Find out without
+/// renaming again: a staging file still there is deleted; a published one stays.
+- (void)resolveSupersededRename:(NSString *)reason
+{
+    SeafConnection *conn = _connection;
+    SeafResumableUploadRecord *r = _record;
+    NSString *stagingPath = [r.parentDir stringByAppendingPathComponent:r.committedName ?: r.stagingName];
+    void (^close)(NSString *) = ^(NSString *why) {
+        if (![self abandonRecord:why]) return;
+        self->_record = nil;
+        self->_reason = reason;
+        [self startNewAttempt];
+    };
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [conn resumable_fileInfoInRepo:r.repoId path:stagingPath completion:^(NSInteger status, NSDictionary *info, NSError *error) {
+            [self onQueue:^{
+                if (status == 200) {
+                    close(reason);   // not renamed: stagingCommitted makes abandonRecord delete it
+                    return;
+                }
+                if (status != 404) {
+                    if ([SeafResumableUploadPolicy isCancellationError:error]) { [self finishCancelled]; return; }
+                    if ([self finishIfThrottledOrUnauthorized:status reason:@"rename-resolve"]) return;
+                    [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"rename-resolve-failed" error:error];
+                    return;
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [conn resumable_listDirInRepo:r.repoId path:r.parentDir completion:^(NSInteger listStatus, NSArray<NSDictionary *> *entries, NSError *listError) {
+                        [self onQueue:^{
+                            if (!entries) {
+                                if ([self finishIfThrottledOrUnauthorized:listStatus reason:@"rename-resolve"]) return;
+                                [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"rename-resolve-failed" error:listError];
+                                return;
+                            }
+                            NSString *published = nil;
+                            SeafResumableRenameResolution res = [SeafResumableUploadPolicy resolveRenameWithStagingExists:NO listing:entries
+                                                                                                               snapshot:r.renameSnapshot
+                                                                                                             targetName:r.targetName
+                                                                                                                    oid:r.oid ?: @""
+                                                                                                          publishedName:&published];
+                            // The staging name is gone either way; a published copy is left as it is.
+                            self->_record.stagingCommitted = NO;
+                            if (res == SeafResumableRenamePublished) {
+                                Info("[ResumableUpload] %@: the old content was published as %@ and stays (superseded-published)",
+                                     self->_targetName, published);
+                                close(@"superseded-published");
+                            } else {
+                                close(reason);
+                            }
+                        }];
+                    }];
+                });
+            }];
+        }];
+    });
 }
 
 /// A done record of this task: answer success when the published file is still ours (plan §6.6).
 - (void)checkReceipt:(SeafResumableUploadRecord *)receipt
 {
-    long long firstLen = MIN(SeafResumableChunkSize, _fileSize);
-    NSString *firstHash = [SeafChunkRequestBuilder sha1OfFileAtPath:_localPath start:0 length:firstLen];
-    BOOL same = [self contentSignatureMatches:receipt] && receipt.chunkHashes.count > 0
-        && [receipt.chunkHashes.firstObject isEqualToString:firstHash] && receipt.finalName.length > 0 && receipt.oid.length > 0;
-    if (!same) {
+    // The whole content and the target must match, not just the first segment (hardening plan §3.5).
+    NSString *why = nil;
+    SeafResumableContentMatch match = [self matchRecord:receipt reason:&why];
+    if (match == SeafResumableContentUnknown) {
+        [self finishWithOutcome:SeafResumableOutcomeRetryable reason:why error:nil];
+        return;
+    }
+    if (match == SeafResumableContentDifferent || receipt.finalName.length == 0 || receipt.oid.length == 0) {
+        // Only the receipt goes; the file it published stays.
         [_store deleteAttempt:receipt.attemptId];
+        _reason = why;
         [self startNewAttempt];
         return;
     }
@@ -474,9 +831,12 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                     self->_record = [receipt copy];
                     self->_reason = @"receipt";
                     if (self->_startOffset < 0) self->_startOffset = receipt.confirmedOffset;
+                    [self->_store clearRebuildBudgetForTaskId:self->_taskId];
                     [self reportProgress:self->_fileSize];
                     [self finishWithOutcome:SeafResumableOutcomeSuccess oid:receipt.oid reason:@"receipt" error:nil];
-                } else if (status == 0 || status >= 500) {
+                } else if ([self finishIfThrottledOrUnauthorized:status reason:@"receipt-check"]) {
+                    return;
+                } else if ([SeafResumableUploadPolicy statusClassForStatus:status] == SeafResumableStatusTransient) {
                     [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"receipt-check-failed" error:error];
                 } else {
                     // Published file gone or changed since: upload again.
@@ -496,11 +856,14 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
         [self finishFallback:_reason ?: @"no-source"];
         return;
     }
-    if (++_newAttempts > kMaxNewAttemptsPerRun + 1) {
+    // A content the server failed to commit waits, then gives up (hardening plan §3.1).
+    if ([self finishForBudget]) return;
+    // Counted when an attempt is actually inserted; waiting for another execution is free (hardening plan §3.3).
+    if (_newAttempts > kMaxNewAttemptsPerRun) {
         [self finishFallback:_reason ?: @"too-many-attempts"];
         return;
     }
-    if (!_overwrite) {
+    if (!_overwrite || _targetChecked) {
         [self insertNewAttempt];
         return;
     }
@@ -512,12 +875,16 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
         [conn resumable_fileInfoInRepo:repoId path:path completion:^(NSInteger status, NSDictionary *info, NSError *error) {
             [self onQueue:^{
                 if (status == 404) {
+                    // Checked again before the rename (prepareRename), so not while waiting.
+                    self->_targetChecked = YES;
                     [self insertNewAttempt];
                 } else if (status == 200) {
                     [self finishFallback:@"overwrite-existing"];
                 } else if ([SeafResumableUploadPolicy isCancellationError:error]) {
                     [self finishCancelled];
-                } else if (status == 0 || status >= 500) {
+                } else if ([self finishIfThrottledOrUnauthorized:status reason:@"target-check"]) {
+                    return;
+                } else if ([SeafResumableUploadPolicy statusClassForStatus:status] == SeafResumableStatusTransient) {
                     [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"target-check-failed" error:error];
                 } else {
                     [self finishFallback:@"target-check-failed"];
@@ -544,18 +911,28 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     r.entry = _entry;
     r.runToken = _runToken;
 
+    // The source must still be what this execution was given (hardening review, P1).
+    if ([self sourceSizeChanged]) return;
     NSArray<SeafResumableUploadRecord *> *replaced = nil;
-    SeafResumableClaim claim = [_store insertAttempt:r replaced:&replaced];
+    // The budget is checked again inside the insert's transaction: another
+    // process may have counted a failure since startNewAttempt looked.
+    SeafResumableClaim claim = [_store insertAttempt:r budgetKey:[self contentKey] replaced:&replaced];
     if (claim == SeafResumableClaimBusy) {
         [self waitForOtherExecution];
+        return;
+    }
+    if (claim == SeafResumableClaimBudgetBlocked) {
+        [self finishForBudget];
         return;
     }
     if (claim != SeafResumableClaimGranted) {
         [self finishFallback:@"store-failed"];
         return;
     }
+    _newAttempts += 1;
     for (SeafResumableUploadRecord *old in replaced) {
-        if (old.stagingCommitted) [self deleteRemoteFileNamed:old.committedName ?: old.stagingName];
+        // Where the replaced attempt put it, not where this one goes.
+        if (old.stagingCommitted) [self deleteStagingOfRecord:old name:old.committedName ?: old.stagingName];
     }
     _record = r;
     _failures = 0;
@@ -565,35 +942,9 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     [self uploadLoop];
 }
 
-/// Checks that confirmed segments still match the local file (plan D8).
+/// The confirmed segments were checked against the local file in -continueRecord: (plan D8).
 - (void)resumeUploading
 {
-    if (![self contentSignatureMatches:_record]) {
-        [self abandonRecord:@"content-changed"];
-        _record = nil;
-        [self startNewAttempt];
-        return;
-    }
-    NSString *identity = [SeafChunkRequestBuilder fileIdentityAtPath:_localPath];
-    if (![identity isEqualToString:_record.fileIdentity]) {
-        long long count = (long long)_record.chunkHashes.count;
-        long long confirmedSegments = (_record.confirmedOffset + _record.chunkSize - 1) / _record.chunkSize;
-        BOOL same = count == confirmedSegments;
-        for (long long i = 0; same && i < count; i++) {
-            long long start = i * _record.chunkSize;
-            long long len = MIN(_record.chunkSize, _fileSize - start);
-            NSString *hash = [SeafChunkRequestBuilder sha1OfFileAtPath:_localPath start:start length:len];
-            same = [hash isEqualToString:_record.chunkHashes[(NSUInteger)i]];
-        }
-        if (!same) {
-            [self abandonRecord:@"content-changed"];
-            _record = nil;
-            [self startNewAttempt];
-            return;
-        }
-        _record.fileIdentity = identity;
-        if (![self save]) return;
-    }
     // Show the confirmed part straight away instead of starting from 0 (plan §6.2).
     [self reportProgress:_record.confirmedOffset];
     [self uploadLoop];
@@ -630,7 +981,9 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                     next();
                 } else if ([SeafResumableUploadPolicy isCancellationError:error]) {
                     [self finishCancelled];
-                } else if (status == 0 || status >= 500) {
+                } else if ([self finishIfThrottledOrUnauthorized:status reason:@"upload-link"]) {
+                    return;
+                } else if ([SeafResumableUploadPolicy statusClassForStatus:status] == SeafResumableStatusTransient) {
                     [self failTransient:@"upload-link" then:next];
                 } else if (status == 403 || status == 404) {
                     [self finishTerminal:status reason:@"upload-link"];
@@ -676,6 +1029,12 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
             _probe = @"terminal";
             [self finishTerminal:404 reason:@"query-404"];
             return;
+        case SeafResumableProbeUnsupported:
+            // Not marked for the account: a proxy's own page on a real 404
+            // must not turn segmenting off for a day (PR #564 review).
+            _probe = @"no-route";
+            [self finishFallback:@"query-404-no-route"];
+            return;
         case SeafResumableProbeInvalid:
             _probe = @"invalid";
             [self finishFallback:@"invalid-response"];
@@ -684,6 +1043,12 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
             _probe = @"not-enabled";
             [_store markNotEnabledForAccount:[self account]];
             [self finishFallback:@"not-enabled"];
+            return;
+        case SeafResumableProbeThrottled:
+            [self finishThrottled:@"query-429"];
+            return;
+        case SeafResumableProbeUnauthorized:
+            [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"query-401" error:nil];
             return;
         case SeafResumableProbeSupported:
             _probe = @"supported";
@@ -714,7 +1079,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
             if (![self save]) return;
             break;
         case SeafResumableAlignContentChanged:
-            [self abandonRecord:@"in-flight-changed"];
+            if (![self abandonRecord:@"in-flight-changed"]) return;
             _record = nil;
             _reason = @"in-flight-changed";
             [self startNewAttempt];
@@ -723,9 +1088,10 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
             [self confirmFinal];
             return;
         case SeafResumableAlignUntrusted: {
+            // An execution that lost the attempt counts nothing against the account.
+            if (![self abandonRecord:@"offset-regression"]) return;
             NSInteger count = [_store noteOffsetRegressionForAccount:[self account]];
             if (count >= 2) [_store disableForAccount:[self account] forSeconds:24 * 3600 reason:@"offset-regression"];
-            [self abandonRecord:@"offset-regression"];
             _record = nil;
             _reason = @"offset-regression";
             if (count >= 2) {
@@ -744,6 +1110,29 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 - (void)sendNextSegment
 {
     if ([self stopped]) return;
+    // Before anything is written as in flight: a segment that will not go out is not recorded (hardening plan §3.4).
+    if ([self cooldownLeft] > 0) {
+        [self finishThrottled:@"cooldown"];
+        return;
+    }
+    // The source may change while it is being sent: one stat per segment (hardening plan §3.8).
+    if ([self sourceSizeChanged]) return;
+    if (![[SeafChunkRequestBuilder fileIdentityAtPath:_localPath] isEqualToString:_record.fileIdentity]) {
+        NSString *why = nil;
+        SeafResumableContentMatch match = [self matchRecord:_record reason:&why];
+        if (match == SeafResumableContentUnknown) {
+            [self finishWithOutcome:SeafResumableOutcomeRetryable reason:why error:nil];
+            return;
+        }
+        if (match == SeafResumableContentDifferent) {
+            if (![self abandonRecord:why]) return;
+            _record = nil;
+            _reason = why;
+            [self startNewAttempt];
+            return;
+        }
+        if (![self save]) return;
+    }
     long long start = _record.confirmedOffset;
     long long end = [SeafResumableUploadPolicy segmentEndForStart:start fileSize:_fileSize chunkSize:_record.chunkSize];
     BOOL isLast = end == _fileSize - 1;
@@ -778,6 +1167,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     if (isLast) {
         _record.state = SeafResumableStateFinalPending;
         _record.finalSentAt = [NSDate date].timeIntervalSince1970;
+        _record.finalSends += 1;   // counted across executions (hardening plan §3.2)
     }
     if (![self save]) {
         [SeafChunkRequestBuilder removeBodyFile:req];
@@ -804,12 +1194,44 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                                                                                                     bodyString:text error:error
                                                                                                         isLast:isLast fileSize:self->_fileSize
                                                                                                    stagingName:self->_record.stagingName];
+#if DEBUG
+                if (isLast && [self faultAfterFinalSegment:result]) return;
+                if (isLast && result.outcome == SeafResumableChunkCommitted && [SeafResumableFaults isOn:@"commit-fails"]) {
+                    // The server's commit failed and its temporary file is gone.
+                    [self deleteStagingOfRecord:self->_record name:result.committedName];
+                    result = [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkUncertain status:500];
+                }
+#endif
                 [self handleSegment:req result:result];
             }];
         }];
         [self track:task];
     });
 }
+
+#if DEBUG
+/// Fault `tail-swap`: the final segment went out and the execution ends before
+/// its answer counts, while the source changes in its last 4 KiB only. YES when
+/// it fired.
+- (BOOL)faultAfterFinalSegment:(SeafResumableChunkResult *)result
+{
+    if (![SeafResumableFaults consume:@"tail-swap"]) return NO;
+    NSUInteger len = (NSUInteger)MIN(4096LL, _fileSize);
+    SeafFaultRewriteSource(_localPath, _fileSize - (long long)len, len, NO);
+    [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"fault-tail-swap" error:nil];
+    return YES;
+}
+
+/// Fault `drop-last-hash`: a record written by the old confirm path, without the final segment's hash.
+- (void)faultDropLastHash
+{
+    long long segments = [SeafResumableUploadPolicy segmentCountForFileSize:_fileSize chunkSize:_record.chunkSize];
+    if ([SeafResumableFaults isOn:@"drop-last-hash"] && (long long)_record.chunkHashes.count == segments && segments > 0) {
+        _record.chunkHashes = [_record.chunkHashes subarrayWithRange:NSMakeRange(0, _record.chunkHashes.count - 1)];
+        NSLog(@"[ResumableUpload] fault drop-last-hash fired");
+    }
+}
+#endif
 
 - (void)handleSegment:(SeafChunkRequest *)req result:(SeafResumableChunkResult *)result
 {
@@ -825,6 +1247,29 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
             _record.inflightHash = nil;
             if (![self save]) return;
             _failures = 0;
+#if DEBUG
+            if ((NSInteger)_record.chunkHashes.count == [SeafResumableFaults intValue:@"mutate-after" fallback:-1]
+                && [SeafResumableFaults consume:@"mutate-after"]) {
+                // Inside the first segment, which the server already has.
+                SeafFaultRewriteSource(_localPath, _record.chunkSize / 2, 4096, YES);
+            }
+            if ((NSInteger)_record.chunkHashes.count == [SeafResumableFaults intValue:@"grow-after" fallback:-1]
+                && [SeafResumableFaults consume:@"grow-after"]) {
+                // The source grows at its end while it is being sent.
+                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:_localPath];
+                [fh seekToEndOfFile];
+                [fh writeData:[@"GROWN-8B" dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh closeFile];
+                NSLog(@"[ResumableUpload] fault grow-after appended 8 bytes to %@", _localPath.lastPathComponent);
+            }
+            if (_record.chunkHashes.count == 1 && [SeafResumableFaults intValue:@"hold" fallback:0] > 0) {
+                NSInteger seconds = [SeafResumableFaults intValue:@"hold" fallback:0];
+                if ([SeafResumableFaults consume:@"hold"]) {
+                    [self after:seconds do:^{ [self uploadLoop]; }];
+                    return;
+                }
+            }
+#endif
             [self uploadLoop];
             return;
         case SeafResumableChunkCommitted:
@@ -836,15 +1281,18 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
             _record.oid = result.committedId;
             _record.stagingCommitted = YES;
             _record.state = SeafResumableStateCommitted;
+#if DEBUG
+            [self faultDropLastHash];
+#endif
             if (![self save]) return;
             _failures = 0;
             [self verifyCommitted];
             return;
         case SeafResumableChunkHeaderIgnored:
-            // The server took a segment for a whole file: only a staging-named file is affected.
-            [self deleteRemoteFileNamed:result.committedName ?: _record.stagingName];
-            [_store disableForAccount:[self account] serverVersion:_connection.serverVersion reason:@"header-ignored"];
-            [self finishFallback:@"header-ignored"];
+            [self headerIgnored:result.committedName ?: _record.stagingName];
+            return;
+        case SeafResumableChunkUncertainMiddle:
+            [self checkUncertainMiddle];
             return;
         case SeafResumableChunkOffsetMismatch: {
             [self revertFinalPendingIfNeeded];
@@ -871,7 +1319,52 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
             _finalConfirmSince = nil;
             [self confirmFinal];
             return;
+        case SeafResumableChunkThrottled:
+            // A rate limiter answers before the request reaches the server: a
+            // final segment stays pending, to be confirmed after the cooldown,
+            // and the send is not counted (hardening plan §3.2, §3.4).
+            if (req.isLastChunk && _record.finalSends > 0) {
+                _record.finalSends -= 1;
+                if (![self save]) return;
+            }
+            [self finishThrottled:@"segment-429"];
+            return;
+        case SeafResumableChunkUnauthorized:
+            [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"segment-401" error:nil];
+            return;
     }
+}
+
+/// The server took a segment for a whole file: only a staging-named file is affected.
+- (void)headerIgnored:(NSString *)committedName
+{
+    [self deleteStagingOfRecord:_record name:committedName];
+    [_store disableForAccount:[self account] serverVersion:_connection.serverVersion reason:@"header-ignored"];
+    [self finishFallback:@"header-ignored"];
+}
+
+/// An intermediate segment got a 2xx that proves nothing. If the server took it
+/// for a whole file, the staging name exists now; otherwise the next query lines
+/// the offsets up again (hardening plan §3.9).
+- (void)checkUncertainMiddle
+{
+    SeafConnection *conn = _connection;
+    NSString *repoId = _record.repoId;
+    NSString *path = [_record.parentDir stringByAppendingPathComponent:_record.stagingName];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [conn resumable_fileInfoInRepo:repoId path:path completion:^(NSInteger status, NSDictionary *info, NSError *error) {
+            [self onQueue:^{
+                if (status == 200) {
+                    NSString *name = [info[@"obj_name"] isKindOfClass:[NSString class]] ? info[@"obj_name"] : self->_record.stagingName;
+                    [self headerIgnored:name];
+                    return;
+                }
+                if ([SeafResumableUploadPolicy isCancellationError:error]) { [self finishCancelled]; return; }
+                if ([self finishIfThrottledOrUnauthorized:status reason:@"segment-check"]) return;
+                [self failTransient:@"segment-uncertain" then:^{ [self uploadLoop]; }];
+            }];
+        }];
+    });
 }
 
 /// A 4xx on the final segment means it was not committed (plan §6.3).
@@ -890,8 +1383,9 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     if ([self stopped]) return;
     if (!_finalConfirmSince) {
         _finalConfirmSince = [NSDate date];
+        _finalPolls = 0;
         NSTimeInterval sinceSent = [NSDate date].timeIntervalSince1970 - _record.finalSentAt;
-        NSTimeInterval wait = MAX(0, kFinalFirstWait - sinceSent);
+        NSTimeInterval wait = MAX(0, SeafScaled(kFinalFirstWait) - sinceSent);
         if (wait > 0) {
             [self after:wait do:^{ [self confirmFinalStep:NO]; }];
             return;
@@ -903,7 +1397,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 - (void)confirmFinalStep:(BOOL)recheck
 {
     if ([self stopped]) return;
-    if (-[_finalConfirmSince timeIntervalSinceNow] > kFinalConfirmLimit) {
+    if (-[_finalConfirmSince timeIntervalSinceNow] > SeafScaled(kFinalConfirmLimit)) {
         [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"final-unconfirmed" error:nil];
         return;
     }
@@ -921,7 +1415,8 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 {
     if ([self stopped]) return;
     if (status != 200 && status != 404) {
-        [self after:kFinalPollInterval do:^{ [self confirmFinalStep:recheck]; }];
+        if ([self finishIfThrottledOrUnauthorized:status reason:@"final-confirm"]) return;
+        [self after:[self nextFinalPoll] do:^{ [self confirmFinalStep:recheck]; }];
         return;
     }
     BOOL exists = status == 200;
@@ -933,28 +1428,33 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
         if (r == SeafResumableFinalCommitted) {
             [self markCommittedWithName:info[@"obj_name"] fileId:info[@"obj_id"]];
         } else {
-            [self deleteRemoteFileNamed:_record.stagingName];
-            [self after:kFinalPollInterval do:^{ [self confirmFinalStep:recheck]; }];
+            [self deleteStagingOfRecord:_record name:_record.stagingName];
+            [self after:[self nextFinalPoll] do:^{ [self confirmFinalStep:recheck]; }];
         }
         return;
     }
     if (recheck) {
-        // The request ended and nothing was committed: start over (plan §6.3, q == 0).
-        [self abandonRecord:@"final-not-committed"];
-        _record = nil;
-        _reason = @"final-not-committed";
-        [self startNewAttempt];
+        // The request ended and nothing was committed (plan §6.3, q == 0).
+        [self commitFailed:@"final-not-committed"];
         return;
     }
     [self queryOffsetThen:^(SeafResumableProbeResult *probe) {
         if (probe.kind == SeafResumableProbeCancelled) { [self finishCancelled]; return; }
         if (probe.kind == SeafResumableProbeTerminal) { [self finishTerminal:404 reason:@"query-404"]; return; }
-        if (probe.kind == SeafResumableProbeTransient || probe.kind == SeafResumableProbeInvalid) {
-            [self after:kFinalPollInterval do:^{ [self confirmFinalStep:NO]; }];
+        if (probe.kind == SeafResumableProbeThrottled) { [self finishThrottled:@"final-confirm-429"]; return; }
+        if (probe.kind == SeafResumableProbeUnauthorized) {
+            [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"final-confirm-401" error:nil];
+            return;
+        }
+        // The route answered before the final segment: a 404 without seahub's
+        // message now is no proof either way, so it is polled again.
+        if (probe.kind == SeafResumableProbeTransient || probe.kind == SeafResumableProbeInvalid
+            || probe.kind == SeafResumableProbeUnsupported) {
+            [self after:[self nextFinalPoll] do:^{ [self confirmFinalStep:NO]; }];
             return;
         }
         // Supported or not enabled: only the offset matters here.
-        NSTimeInterval elapsed = [NSDate date].timeIntervalSince1970 - self->_record.finalSentAt;
+        NSTimeInterval elapsed = ([NSDate date].timeIntervalSince1970 - self->_record.finalSentAt) * SeafTimeScale();
         SeafResumableFinalResolution r = [SeafResumableUploadPolicy resolveFinalWithStagingExists:NO stagingSize:-1
                                                                                      serverOffset:probe.uploadedBytes
                                                                                   confirmedOffset:self->_record.confirmedOffset
@@ -962,7 +1462,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                                                                             secondsSinceFinalSent:elapsed];
         switch (r) {
             case SeafResumableFinalWait: {
-                [self after:kFinalPollInterval do:^{ [self confirmFinalStep:NO]; }];
+                [self after:[self nextFinalPoll] do:^{ [self confirmFinalStep:NO]; }];
                 break;
             }
             case SeafResumableFinalResend:
@@ -970,6 +1470,17 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                     [self finishFallback:@"final-resend-no-source"];
                     break;
                 }
+                if (self->_record.finalSends >= SeafResumableMaxFinalSends) {
+                    // Sent three times and confirmed again: the final segment does not get through.
+                    [self commitFailed:@"final-resend-exhausted"];
+                    break;
+                }
+                if (self->_finalResends >= 1) {
+                    // One resend per execution; the record waits for the next one (hardening plan §3.2).
+                    [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"final-resend-limit" error:nil];
+                    break;
+                }
+                self->_finalResends += 1;
                 self->_record.state = SeafResumableStateUploading;
                 if (![self save]) return;
                 self->_finalConfirmSince = nil;
@@ -979,10 +1490,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                 [self confirmFinalStep:YES];
                 break;
             default:
-                [self abandonRecord:@"final-untrusted"];
-                self->_record = nil;
-                self->_reason = @"final-untrusted";
-                [self startNewAttempt];
+                [self commitFailed:@"final-untrusted"];
                 break;
         }
     }];
@@ -990,6 +1498,11 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 
 - (void)markCommittedWithName:(NSString *)name fileId:(NSString *)fileId
 {
+    // The final segment's hash was in flight; keep it so the digest covers the whole file (hardening plan §3.6).
+    long long segments = [SeafResumableUploadPolicy segmentCountForFileSize:_fileSize chunkSize:_record.chunkSize];
+    if (_record.inflightEnd == _fileSize && _record.inflightHash.length > 0 && (long long)_record.chunkHashes.count == segments - 1) {
+        _record.chunkHashes = [_record.chunkHashes arrayByAddingObject:_record.inflightHash];
+    }
     _record.committedName = [name isKindOfClass:[NSString class]] ? name : _record.stagingName;
     _record.oid = [fileId isKindOfClass:[NSString class]] ? fileId : nil;
     _record.confirmedOffset = _fileSize;
@@ -997,6 +1510,9 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     _record.inflightHash = nil;
     _record.stagingCommitted = YES;
     _record.state = SeafResumableStateCommitted;
+#if DEBUG
+    [self faultDropLastHash];
+#endif
     if (![self save]) return;
     [self verifyCommitted];
 }
@@ -1019,7 +1535,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                                                         windowLength:kProbeWindowLength error:&error];
         if (!windows) {
             // Unchecked, the staging file must not be published.
-            [self abandonRecord:@"verify-no-source"];
+            if (![self abandonRecord:@"verify-no-source"]) return;
             [self finishWithOutcome:SeafResumableOutcomeRetryable reason:@"verify-no-source" error:error];
             return;
         }
@@ -1045,11 +1561,12 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                 [self rejectStaging:@"range-unsupported"];
                 break;
             case SeafResumableVerifyGone:
-                // The staging file vanished: nothing to publish, start over.
+                // The staging file vanished: nothing to publish.
                 self->_record.stagingCommitted = NO;
-                [self abandonRecord:@"staging-gone"];
-                self->_record = nil;
-                [self startNewAttempt];
+                [self commitFailed:@"staging-gone"];
+                break;
+            case SeafResumableVerifyThrottled:
+                [self finishThrottled:@"verify-429"];
                 break;
             case SeafResumableVerifyCancelled:
                 [self finishCancelled];
@@ -1090,6 +1607,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                 [self onQueue:^{
                     if (!entries) {
                         if ([SeafResumableUploadPolicy isCancellationError:error]) { [self finishCancelled]; return; }
+                        if ([self finishIfThrottledOrUnauthorized:status reason:@"list-dir"]) return;
                         [self failTransient:@"list-dir" then:^{ [self prepareRename]; }];
                         return;
                     }
@@ -1116,6 +1634,8 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                     [self finishFallback:@"target-appeared"];
                 } else if ([SeafResumableUploadPolicy isCancellationError:error]) {
                     [self finishCancelled];
+                } else if ([self finishIfThrottledOrUnauthorized:status reason:@"target-check"]) {
+                    return;
                 } else {
                     [self failTransient:@"target-check" then:^{ [self prepareRename]; }];
                 }
@@ -1127,6 +1647,21 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 - (void)sendRename
 {
     if ([self stopped]) return;
+#if DEBUG
+    if ([SeafResumableFaults consume:@"pre-rename-collide"]) {
+        // Someone creates the target between the check and the rename.
+        SeafConnection *conn = _connection;
+        NSString *repoId = _repoId;
+        NSString *targetPath = [_parentDir stringByAppendingPathComponent:_targetName];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [conn resumable_debugCreateEmptyFileInRepo:repoId path:targetPath completion:^(NSInteger status) {
+                NSLog(@"[ResumableUpload] fault pre-rename-collide created %@ (%ld)", targetPath, (long)status);
+                [self onQueue:^{ [self sendRename]; }];
+            }];
+        });
+        return;
+    }
+#endif
     NSString *stagingPath = [_parentDir stringByAppendingPathComponent:_record.committedName ?: _record.stagingName];
     SeafConnection *conn = _connection;
     NSString *repoId = _repoId;
@@ -1142,9 +1677,13 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                         return;
                     }
                     [self publishedAs:info[@"obj_name"]];
-                } else if (status >= 400 && status < 500) {
+                } else if ([self finishIfThrottledOrUnauthorized:status reason:@"rename"]) {
+                    // Still rename_pending: the next execution confirms before renaming again.
+                    return;
+                } else if (status >= 400 && status < 500 && status != 408) {
                     [self finishFallback:[NSString stringWithFormat:@"rename-%ld", (long)status]];
                 } else {
+                    // No answer, 5xx or 408 (a proxy may answer it after forwarding): it may have happened.
                     [self confirmRename];
                 }
             }];
@@ -1172,6 +1711,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                 }
                 if (status != 404) {
                     if ([SeafResumableUploadPolicy isCancellationError:error]) { [self finishCancelled]; return; }
+                    if ([self finishIfThrottledOrUnauthorized:status reason:@"rename-confirm"]) return;
                     [self failTransient:@"rename-confirm" then:^{ [self confirmRename]; }];
                     return;
                 }
@@ -1179,6 +1719,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                     [conn resumable_listDirInRepo:repoId path:dir completion:^(NSInteger listStatus, NSArray<NSDictionary *> *entries, NSError *listError) {
                         [self onQueue:^{
                             if (!entries) {
+                                if ([self finishIfThrottledOrUnauthorized:listStatus reason:@"rename-confirm"]) return;
                                 [self failTransient:@"rename-confirm" then:^{ [self confirmRename]; }];
                                 return;
                             }
@@ -1193,9 +1734,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
                             } else {
                                 // Staging file gone and no published copy: someone removed it.
                                 self->_record.stagingCommitted = NO;
-                                [self abandonRecord:@"staging-gone"];
-                                self->_record = nil;
-                                [self startNewAttempt];
+                                [self commitFailed:@"staging-gone"];
                             }
                         }];
                     }];
@@ -1208,8 +1747,15 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
 - (void)publishedAs:(NSString *)name
 {
     if (_overwrite && ![name isEqualToString:_targetName]) {
-        // Auto-renamed while the task wanted to overwrite: fall back and remove our copy.
-        _record.committedName = name;
+        // Auto-renamed while the task wanted to overwrite: someone created the
+        // target meanwhile. The copy is published now; deleting it by path after
+        // checking its oid could still remove someone's newer edit, so it stays.
+        // The single-request upload then overwrites the target as asked
+        // (hardening plan §3.9).
+        Warning("[ResumableUpload] %@: published as %@ (oid %@) because the target appeared; the copy stays (rename-collided-kept)",
+                _targetName, name, _record.oid ?: @"-");
+        _record.committedName = nil;
+        _record.stagingCommitted = NO;
         [self finishFallback:@"rename-collided"];
         return;
     }
@@ -1219,6 +1765,7 @@ static const NSTimeInterval kTombstoneTTL = 24 * 3600;
     if (![self save]) return;
     [_store addTombstoneForAccount:[self account] repoId:_repoId parentDir:_parentDir
                        stagingName:_record.stagingName checkUntil:[NSDate date].timeIntervalSince1970 + kTombstoneTTL];
+    [_store clearRebuildBudgetForTaskId:_taskId];
     [self reportProgress:_fileSize];
     [self finishWithOutcome:SeafResumableOutcomeSuccess oid:_record.oid reason:_reason error:nil];
 }
