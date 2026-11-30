@@ -14,6 +14,20 @@ NSString * const SeafFPErrorReasonTouchIdEnabled = @"touchIdEnabled";
 // Same keys AFNetworking uses; spelled out so this file does not import AFNetworking.
 static NSString * const kAFFailingResponseKey = @"com.alamofire.serialization.response.error.response";
 static NSString * const kAFFailingResponseDataKey = @"com.alamofire.serialization.response.error.data";
+// SeafResumableErrorDomain and SeafResumableErrorTerminal (SeafResumableUploadDefines.h), spelled
+// out for the same reason. A terminal error of a resumable upload carries no response, only the
+// HTTP status in "HTTPStatus" (0 when the server never refused, e.g. the rebuild budget ran out).
+static NSString * const kSeafResumableErrorDomain = @"SeafResumableUpload";
+static const NSInteger kSeafResumableErrorTerminal = 1;
+
+/// YES for a resumable upload that ended for good; `status` is what the server answered, or 0.
+static BOOL SeafFPIsResumableTerminal(NSError *error, NSInteger *status)
+{
+    if (![error.domain isEqualToString:kSeafResumableErrorDomain] || error.code != kSeafResumableErrorTerminal) return NO;
+    id value = error.userInfo[@"HTTPStatus"];
+    if (status) *status = [value isKindOfClass:[NSNumber class]] ? [value integerValue] : 0;
+    return YES;
+}
 
 @implementation SeafFPErrors
 
@@ -119,6 +133,22 @@ static NSString * const kAFFailingResponseDataKey = @"com.alamofire.serializatio
     if ([error.domain isEqualToString:NSFileProviderErrorDomain]) {
         return error;
     }
+    // A resumable upload the server refused for good. Retrying it as "server
+    // unreachable" made the system deliver the item again at every listing.
+    NSInteger resumableStatus = 0;
+    if (SeafFPIsResumableTerminal(error, &resumableStatus)) {
+        switch (resumableStatus) {
+            case 443: // out of quota
+            case 507:
+                return [self insufficientQuota];
+            case 404: // library or folder gone
+                return [self noSuchItem];
+            case 0:   // the server kept failing to commit it (rebuild budget): retried later, held back per item
+                return [self serverUnreachable];
+            default:  // too large, invalid name, no permission in the folder: broken until the item changes
+                return [self cannotSynchronize];
+        }
+    }
     NSInteger status = [self statusOfSeafError:error];
     switch (status) {
         case 401:
@@ -128,6 +158,9 @@ static NSString * const kAFFailingResponseDataKey = @"com.alamofire.serializatio
             return [self noSuchItem];
         case 409:
             return [self filenameCollision];
+        case 408: // request timeout (often a proxy)
+        case 429: // throttled: CannotSynchronize would stop the system from ever retrying the item
+            return [self serverUnreachable];
         case 443: // seahub HTTP_443_ABOVE_QUOTA / fileserver "Out of quota."
         case 507:
             return [self insufficientQuota];
@@ -201,6 +234,8 @@ static NSString * const kAFFailingResponseDataKey = @"com.alamofire.serializatio
 
 + (BOOL)seafErrorConcernsOneItem:(NSError *)error
 {
+    // Whatever made a resumable upload end for good, it was this item's upload.
+    if (SeafFPIsResumableTerminal(error, NULL)) return YES;
     NSInteger status = [self statusOfSeafError:error];
     if (status == 0) return NO;   // never answered
     // 401 is the session, 408 / 429 the server asking for a pause.

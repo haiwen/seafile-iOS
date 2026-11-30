@@ -55,6 +55,37 @@
 
 #pragma mark - Upload Tasks
 
+#if DEBUG
+/// Resumable upload hardening plan §6.2: the launch argument
+/// `-SeafDebugUpload "<repo id>|<folder>|<file path>[|overwrite]"` queues one
+/// upload of a copy of that file, so fault scenarios run without the UI.
+/// Several uploads are separated by ";".
+- (void)debugQueueUploadForConnection:(SeafConnection *)conn
+{
+    NSString *specs = [[NSUserDefaults standardUserDefaults] stringForKey:@"SeafDebugUpload"];
+    for (NSString *spec in [specs componentsSeparatedByString:@";"]) {
+        NSArray<NSString *> *parts = [spec componentsSeparatedByString:@"|"];
+        if (parts.count < 3) continue;
+        NSString *source = parts[2];
+        NSString *dir = [conn uniqueUploadDir];
+        NSString *path = [dir stringByAppendingPathComponent:source.lastPathComponent];
+        NSError *error = nil;
+        if (![Utils checkMakeDir:dir] || ![[NSFileManager defaultManager] copyItemAtPath:source toPath:path error:&error]) {
+            Warning("[ResumableUpload] debug upload: cannot copy %@: %@", source, error);
+            continue;
+        }
+        SeafUploadFile *ufile = [[SeafUploadFile alloc] initWithPath:path];
+        ufile.model.overwrite = parts.count > 3 && [parts[3] isEqualToString:@"overwrite"];
+        NSString *folder = parts[1].length > 0 ? parts[1] : @"/";
+        ufile.udir = [[SeafDir alloc] initWithConnection:conn oid:nil repoId:parts[0] perm:@"rw"
+                                                    name:folder.lastPathComponent path:folder mime:nil mtime:0];
+        Info("[ResumableUpload] debug upload %@ to %@:%@ task=%@ overwrite=%d", path.lastPathComponent, parts[0], folder,
+             ufile.model.taskId, ufile.model.overwrite);
+        [self addUploadTask:ufile];
+    }
+}
+#endif
+
 - (BOOL)addUploadTask:(SeafUploadFile *)file {
     return [self addUploadTask:file priority:NSOperationQueuePriorityNormal];
 }
@@ -281,6 +312,9 @@
         SeafUploadFile *ufile = (SeafUploadFile *)task;
         [Utils dict:dict setObject:ufile.lpath forKey:@"lpath"];
         [Utils dict:dict setObject:ufile.model.taskId forKey:@"taskId"];
+        if (ufile.model.creatorAcknowledgesReceipt) {
+            [Utils dict:dict setObject:@YES forKey:@"creatorAcknowledgesReceipt"];
+        }
         [Utils dict:dict setObject:[NSNumber numberWithBool:ufile.overwrite] forKey:@"overwrite"];
         [Utils dict:dict setObject:ufile.udir.oid forKey:@"oid"];
         [Utils dict:dict setObject:ufile.udir.repoId forKey:@"repoId"];
@@ -347,6 +381,9 @@
         if ([taskId isKindOfClass:[NSString class]] && taskId.length > 0) {
             ufile.model.taskId = taskId;
         }
+        // A Files app task finished here must leave its receipt to the extension's next delivery.
+        id creatorAcks = [dict objectForKey:@"creatorAcknowledgesReceipt"];
+        ufile.model.creatorAcknowledgesReceipt = [creatorAcks isKindOfClass:[NSNumber class]] && [creatorAcks boolValue];
         SeafDir *udir = [[SeafDir alloc] initWithConnection:conn oid:[dict objectForKey:@"oid"] repoId:[dict objectForKey:@"repoId"] perm:[dict objectForKey:@"perm"] name:[dict objectForKey:@"name"] path:[dict objectForKey:@"path"] mime:[dict objectForKey:@"mime"] mtime:[[dict objectForKey:@"mtime"] integerValue:0]];
         ufile.udir = udir;
         
@@ -369,6 +406,9 @@
     if ([Utils isMainApp]) {
         // Resumable upload housekeeping (plan §9), after the restored tasks were queued.
         [SeafResumableUploadSweeper sweepForConnection:conn];
+#if DEBUG
+        [self debugQueueUploadForConnection:conn];
+#endif
     }
     if (toDelete.count > 0) {
         for (NSString *key in toDelete) {

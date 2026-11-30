@@ -36,6 +36,8 @@
         for (NSDictionary *t in [store tombstonesForAccount:account]) {
             [self checkTombstone:t store:store connection:connection now:now];
         }
+        // Rebuild budgets expire a day after their last failure (hardening plan §3.1).
+        [store pruneRebuildBudgetOlderThan:24 * 3600];
     });
 }
 
@@ -78,7 +80,11 @@
             return;
         }
         case SeafResumableSweepAbandon:
-            [store abandonAttempt:r.attemptId reason:reason];
+            // Judged on a snapshot: the task may have come back and claimed it
+            // since. The store judges again on the row itself (PR #564 review).
+            if (![store abandonAttemptIfStillAbandonable:r.attemptId reason:reason now:[NSDate date].timeIntervalSince1970]) {
+                Debug("[ResumableUpload] sweeper left attempt %@: changed since it looked", r.attemptId);
+            }
             return;
         case SeafResumableSweepFinish:
             [self finishRecord:r connection:connection];
@@ -88,6 +94,13 @@
 
 + (void)deleteStagingOf:(SeafResumableUploadRecord *)r connection:(SeafConnection *)connection then:(void (^)(BOOL gone))then
 {
+    // Only the attempt's own staging name, never a published file (hardening plan §3.9).
+    NSString *name = r.committedName ?: r.stagingName;
+    if (![SeafResumableUploadPolicy isCommittedName:name forStagingName:r.stagingName]) {
+        Warning("[ResumableUpload] sweeper not deleting %@: not the staging file of attempt %@", name, r.attemptId);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ then(YES); });
+        return;
+    }
     NSString *path = r.stagingPath;
     dispatch_async(dispatch_get_main_queue(), ^{
         [connection resumable_deleteFileInRepo:r.repoId path:path completion:^(NSInteger status, NSError *error) {
@@ -117,6 +130,10 @@
 {
     NSString *account = t[@"account"], *repoId = t[@"repo_id"], *dir = t[@"parent_dir"], *name = t[@"staging_name"];
     BOOL expired = now > [t[@"check_until"] doubleValue];
+    if (![SeafResumableUploadPolicy isStagingName:name]) {
+        [store removeTombstoneForAccount:account repoId:repoId parentDir:dir stagingName:name];
+        return;
+    }
     NSString *path = [dir stringByAppendingPathComponent:name];
     dispatch_async(dispatch_get_main_queue(), ^{
         // Late duplicates of a final segment on old servers can recreate the staging name.

@@ -4,6 +4,7 @@
 //
 
 #import "SeafChunkRequestBuilder.h"
+#import "SeafResumableUploadPolicy.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <sys/stat.h>
 
@@ -250,6 +251,67 @@ static NSError *BuilderError(NSString *message)
         return nil;
     }
     return windows;
+}
+
+#pragma mark - Recovery check (hardening plan §3.5)
+
++ (SeafResumableContentMatch)compareFileAtPath:(NSString *)path
+                                      fileSize:(long long)fileSize
+                                    lastModify:(NSString *)lastModify
+                                      toRecord:(SeafResumableUploadRecord *)r
+                                        reason:(NSString **)reason
+                                      identity:(NSString **)identity
+{
+    BOOL sameModify = (r.lastModify.length == 0 && lastModify.length == 0) || [r.lastModify isEqualToString:lastModify];
+    if (r.fileSize != fileSize || r.chunkSize != SeafResumableChunkSize || !sameModify) {
+        if (reason) *reason = @"content-changed";
+        return SeafResumableContentDifferent;
+    }
+    // The caller's size must be the file's size now; otherwise a grown file would
+    // pass on its unchanged prefix and be sent cut (hardening review, P1).
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    if (attrs && (long long)attrs.fileSize != fileSize) {
+        if (reason) *reason = @"source-changed";
+        return SeafResumableContentUnknown;
+    }
+    NSString *now = [self fileIdentityAtPath:path];
+    if (now.length > 0 && [now isEqualToString:r.fileIdentity]) {
+        if (identity) *identity = now;
+        return SeafResumableContentSame;
+    }
+    // A new identity (the Files app copies every delivery anew): hash what the state relies on.
+    NSInteger count = 0;
+    BOOL inflight = NO;
+    if (![SeafResumableUploadPolicy digestCoverageForRecord:r hashCount:&count inflight:&inflight]) {
+        if (reason) *reason = @"digest-incomplete";
+        return SeafResumableContentDifferent;
+    }
+    for (NSInteger i = 0; i < count; i++) {
+        long long start = (long long)i * r.chunkSize;
+        long long len = MIN(r.chunkSize, fileSize - start);
+        NSString *hash = [self sha1OfFileAtPath:path start:start length:len];
+        if (!hash) {
+            if (reason) *reason = @"content-unreadable";
+            return SeafResumableContentUnknown;
+        }
+        if (![hash isEqualToString:r.chunkHashes[(NSUInteger)i]]) {
+            if (reason) *reason = @"content-changed";
+            return SeafResumableContentDifferent;
+        }
+    }
+    if (inflight) {
+        NSString *hash = [self sha1OfFileAtPath:path start:r.confirmedOffset length:r.inflightEnd - r.confirmedOffset];
+        if (!hash) {
+            if (reason) *reason = @"content-unreadable";
+            return SeafResumableContentUnknown;
+        }
+        if (![hash isEqualToString:r.inflightHash]) {
+            if (reason) *reason = @"in-flight-changed";
+            return SeafResumableContentDifferent;
+        }
+    }
+    if (identity) *identity = now;
+    return SeafResumableContentSame;
 }
 
 @end

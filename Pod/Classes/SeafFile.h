@@ -98,6 +98,8 @@ typedef void (^SeafThumbCompleteBlock)(BOOL ret);
 @property (copy, nonatomic) NSString * _Nullable thumbnailURLStr;
 @property (strong, nonatomic) SeafUploadFile * _Nullable ufile;
 /// Stable id for the next upload of this file (resumable uploads), e.g. the Files app item identifier.
+/// Whoever sets it drops the upload's resumable receipt itself once it has recorded the
+/// result (-[SeafResumableUploadStore acknowledgeTaskId:]); the upload keeps it on success.
 @property (copy, nonatomic, nullable) NSString *uploadTaskId;
 @property (assign, nonatomic) BOOL isDownloading;// Checks if the file is currently being downloaded.
 @property (assign, nonatomic) BOOL downloaded;// Checks if the file is downloaded.

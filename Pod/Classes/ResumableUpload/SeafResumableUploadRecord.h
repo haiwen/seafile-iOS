@@ -57,6 +57,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic) SeafResumableState state;
 @property (nonatomic) NSTimeInterval finalSentAt;
+/// Times this attempt has sent its final segment (hardening plan §3.2); written before each send.
+@property (nonatomic) NSInteger finalSends;
 
 /// Name the server gave the committed staging file (may carry " (n)").
 @property (nonatomic, copy, nullable) NSString *committedName;

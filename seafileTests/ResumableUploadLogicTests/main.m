@@ -57,7 +57,13 @@ static void testProbe(void)
     CHECK([P interpretProbeWithStatus:0 acceptRanges:nil body:nil error:URLError(NSURLErrorTimedOut)].kind == SeafResumableProbeTransient, @"timeout");
     CHECK([P interpretProbeWithStatus:500 acceptRanges:nil body:nil error:nil].kind == SeafResumableProbeTransient, @"500");
     CHECK([P interpretProbeWithStatus:502 acceptRanges:nil body:nil error:nil].kind == SeafResumableProbeTransient, @"502");
-    CHECK([P interpretProbeWithStatus:404 acceptRanges:nil body:nil error:nil].kind == SeafResumableProbeTerminal, @"404");
+    // seahub's own 404 (library or folder gone) carries error_msg; any other 404 is a missing route (PR #564 review).
+    CHECK([P interpretProbeWithStatus:404 acceptRanges:nil body:@{@"error_msg": @"Folder /a not found."} error:nil].kind
+          == SeafResumableProbeTerminal, @"404 from seahub");
+    CHECK([P interpretProbeWithStatus:404 acceptRanges:nil body:nil error:nil].kind == SeafResumableProbeUnsupported, @"404 without a body");
+    CHECK([P interpretProbeWithStatus:404 acceptRanges:nil body:@"<html>Not Found</html>" error:nil].kind == SeafResumableProbeUnsupported, @"404 page");
+    CHECK([P interpretProbeWithStatus:404 acceptRanges:nil body:@{@"detail": @"Not found."} error:nil].kind == SeafResumableProbeUnsupported, @"404 other JSON");
+    CHECK([P interpretProbeWithStatus:404 acceptRanges:nil body:@{@"error_msg": @3} error:nil].kind == SeafResumableProbeUnsupported, @"404 odd error_msg");
     CHECK([P interpretProbeWithStatus:400 acceptRanges:@"bytes" body:nil error:nil].kind == SeafResumableProbeInvalid, @"400");
     CHECK([P interpretProbeWithStatus:200 acceptRanges:@"bytes" body:nil error:nil].kind == SeafResumableProbeInvalid, @"empty body");
     CHECK([P interpretProbeWithStatus:200 acceptRanges:@"bytes" body:@{} error:nil].kind == SeafResumableProbeInvalid, @"missing field");
@@ -101,7 +107,20 @@ static void testChunk(void)
     CHECK(Classify(0, nil, nil, URLError(NSURLErrorCancelled), NO) == SeafResumableChunkCancelled, @"cancel");
     CHECK(Classify(200, @{@"success": @YES}, nil, nil, NO) == SeafResumableChunkAccepted, @"accepted");
     CHECK(Classify(200, good, nil, nil, NO) == SeafResumableChunkHeaderIgnored, @"intermediate committed");
-    CHECK(Classify(200, @"\"abc\"", nil, nil, NO) == SeafResumableChunkHeaderIgnored, @"intermediate odd body");
+    // An odd body is no proof the server took the segment as a file (hardening plan §3.9).
+    CHECK(Classify(200, @"\"abc\"", nil, nil, NO) == SeafResumableChunkUncertainMiddle, @"intermediate odd body");
+    CHECK(Classify(200, nil, nil, URLError(NSURLErrorNetworkConnectionLost), NO) == SeafResumableChunkUncertainMiddle, @"200 cut off");
+    // Whose file before its size: another name of the wrong size is confirmed, not deleted.
+    CHECK(Classify(200, @[@{@"name": @"other.mov", @"id": fid, @"size": @8}], nil, nil, YES) == SeafResumableChunkUncertain, @"other name, other size");
+    CHECK(Classify(200, @[@{@"name": staging, @"id": @"xyz", @"size": @8}], nil, nil, YES) == SeafResumableChunkUncertain, @"bad id, other size");
+    CHECK([P isCommittedName:staging forStagingName:staging], @"staging name");
+    CHECK([P isCommittedName:@".seafile-upload-0123456789abcdef (2).mov" forStagingName:staging], @"auto-renamed staging");
+    CHECK(![P isCommittedName:@".seafile-upload-fedcba9876543210.mov" forStagingName:staging], @"another attempt's staging");
+    CHECK(![P isCommittedName:@"IMG_0001.mov" forStagingName:staging], @"ordinary name");
+    CHECK(![P isCommittedName:@".seafile-upload-0123456789abcdef.mov.bak" forStagingName:staging], @"prefix only");
+    CHECK(![P isCommittedName:@".seafile-upload-0123456789abcdef (x).mov" forStagingName:staging], @"not a number");
+    CHECK(![P isCommittedName:@"IMG (1).mov" forStagingName:@"IMG.mov"], @"a target is never a staging name");
+    CHECK(![P isCommittedName:nil forStagingName:staging] && ![P isCommittedName:staging forStagingName:nil], @"nil");
     CHECK(Classify(200, good, nil, nil, YES) == SeafResumableChunkCommitted, @"final ok");
     SeafResumableChunkResult *r = [P classifyChunkResponseWithStatus:200 body:good bodyString:nil error:nil isLast:YES fileSize:100 stagingName:staging];
     CHECK([r.committedName isEqualToString:staging] && [r.committedId isEqualToString:fid] && r.committedSize == 100, @"committed fields");
@@ -452,6 +471,527 @@ static void testStoreMigration(NSString *dir)
     CHECK([again recordWithAttemptId:@"old"].probeWindows == nil, @"damaged windows dropped");
 }
 
+#pragma mark - Hardening plan (docs/versions/_unreleased/features/upload-resume-hardening-plan.md)
+
+static void testStatusClasses(void)
+{
+    // §3.4: every request class of status codes.
+    CHECK([P statusClassForStatus:0] == SeafResumableStatusTransient, @"no answer");
+    CHECK([P statusClassForStatus:503] == SeafResumableStatusTransient, @"5xx");
+    CHECK([P statusClassForStatus:408] == SeafResumableStatusTransient, @"408");
+    CHECK([P statusClassForStatus:429] == SeafResumableStatusThrottled, @"429");
+    CHECK([P statusClassForStatus:401] == SeafResumableStatusUnauthorized, @"401");
+    CHECK([P statusClassForStatus:403] == SeafResumableStatusOther, @"403 is the caller's");
+    CHECK([P statusClassForStatus:200] == SeafResumableStatusOther, @"200");
+
+    CHECK([P interpretProbeWithStatus:429 acceptRanges:nil body:nil error:nil].kind == SeafResumableProbeThrottled, @"probe 429");
+    CHECK([P interpretProbeWithStatus:401 acceptRanges:nil body:nil error:nil].kind == SeafResumableProbeUnauthorized, @"probe 401");
+    CHECK([P interpretProbeWithStatus:408 acceptRanges:nil body:nil error:nil].kind == SeafResumableProbeTransient, @"probe 408");
+    CHECK([P interpretProbeWithStatus:400 acceptRanges:nil body:nil error:nil].kind == SeafResumableProbeInvalid, @"probe 400 unchanged");
+
+    // A 408 may come from a proxy after the whole final segment went through: unknown, not "not committed".
+    CHECK(Classify(408, nil, nil, nil, YES) == SeafResumableChunkUncertain, @"final 408 uncertain");
+    CHECK(Classify(408, nil, nil, nil, NO) == SeafResumableChunkTransient, @"middle 408 transient");
+    CHECK(Classify(429, nil, nil, nil, YES) == SeafResumableChunkThrottled, @"final 429");
+    CHECK(Classify(429, nil, nil, nil, NO) == SeafResumableChunkThrottled, @"middle 429");
+    CHECK(Classify(401, nil, nil, nil, YES) == SeafResumableChunkUnauthorized, @"final 401");
+    CHECK(Classify(413, nil, nil, nil, YES) == SeafResumableChunkFallback, @"other 4xx unchanged");
+}
+
+static void testCooldownPolicy(void)
+{
+    NSDate *now = [NSDate dateWithTimeIntervalSince1970:1000000];
+    CHECK([P throttleDelayForRetryAfter:@"60" streak:1 now:now] == 60, @"seconds");
+    CHECK([P throttleDelayForRetryAfter:@" 120 " streak:1 now:now] == 120, @"trimmed");
+    CHECK([P throttleDelayForRetryAfter:@"1" streak:1 now:now] == 5, @"lower bound");
+    CHECK([P throttleDelayForRetryAfter:@"99999" streak:1 now:now] == 3600, @"upper bound");
+    CHECK([P throttleDelayForRetryAfter:@"0" streak:1 now:now] == 5, @"zero");
+    NSString *date = @"Mon, 12 Jan 1970 13:48:20 GMT";   // 1000100
+    CHECK([P throttleDelayForRetryAfter:date streak:1 now:now] == 100, @"HTTP date: %f", [P throttleDelayForRetryAfter:date streak:1 now:now]);
+    CHECK([P throttleDelayForRetryAfter:nil streak:1 now:now] == 30, @"no header, first");
+    CHECK([P throttleDelayForRetryAfter:@"soon" streak:2 now:now] == 60, @"bad header, second");
+    CHECK([P throttleDelayForRetryAfter:nil streak:5 now:now] == 480, @"fifth");
+    CHECK([P throttleDelayForRetryAfter:nil streak:6 now:now] == 600, @"capped");
+    CHECK([P throttleDelayForRetryAfter:nil streak:60 now:now] == 600, @"no overflow");
+    CHECK([P outerRetryDelayForRetryAfter:1] == 5 && [P outerRetryDelayForRetryAfter:60] == 60
+          && [P outerRetryDelayForRetryAfter:3600] == 120, @"outer retry clamp");
+}
+
+static void testBudgetPolicy(void)
+{
+    // §3.1
+    NSTimeInterval wait = -1;
+    CHECK([P rebuildDecisionWithFailures:0 nextAllowedAt:0 now:100 retryAfter:&wait] == SeafResumableRebuildAllowed, @"0 failures");
+    CHECK([P rebuildDecisionWithFailures:1 nextAllowedAt:700 now:100 retryAfter:&wait] == SeafResumableRebuildWait && wait == 600, @"1 failure waits");
+    CHECK([P rebuildDecisionWithFailures:1 nextAllowedAt:700 now:701 retryAfter:NULL] == SeafResumableRebuildAllowed, @"1 failure, waited");
+    CHECK([P rebuildDecisionWithFailures:2 nextAllowedAt:3700 now:200 retryAfter:&wait] == SeafResumableRebuildWait && wait == 3500, @"2 failures");
+    CHECK([P rebuildDecisionWithFailures:3 nextAllowedAt:0 now:999999 retryAfter:NULL] == SeafResumableRebuildExhausted, @"3 failures");
+    CHECK([P rebuildDelayAfterFailures:1] == 600 && [P rebuildDelayAfterFailures:2] == 3600, @"delays");
+    NSString *k1 = [P contentKeyForFileSize:100 lastModify:@"2026-01-01T00:00:00+08:00" chunkSize:8];
+    NSString *k2 = [P contentKeyForFileSize:101 lastModify:@"2026-01-01T00:00:00+08:00" chunkSize:8];
+    NSString *k3 = [P contentKeyForFileSize:100 lastModify:nil chunkSize:8];
+    CHECK(![k1 isEqualToString:k2] && ![k1 isEqualToString:k3], @"content keys differ");
+
+    // §3.2: polls back off, 10 minutes take about a dozen polls instead of 60.
+    NSTimeInterval total = 0;
+    NSInteger polls = 0;
+    while (total < 600) total += [P finalPollIntervalAfter:polls++];
+    CHECK([P finalPollIntervalAfter:0] == 10 && [P finalPollIntervalAfter:2] == 40 && [P finalPollIntervalAfter:9] == 60, @"intervals");
+    CHECK(polls <= 13, @"%ld polls in 10 minutes", (long)polls);
+    CHECK(SeafResumableMaxFinalSends == 3, @"three final sends");
+}
+
+static void testHardeningStore(NSString *dir)
+{
+    NSString *path = [dir stringByAppendingPathComponent:@"hardening.sqlite"];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    SeafResumableUploadStore *a = [[SeafResumableUploadStore alloc] initWithPath:path];
+    SeafResumableUploadStore *b = [[SeafResumableUploadStore alloc] initWithPath:path];   // another process
+
+    // Rebuild budget, per task and content.
+    NSTimeInterval next = 0;
+    CHECK([a rebuildFailuresForTaskId:@"t" contentKey:@"k" nextAllowedAt:&next] == 0 && next == 0, @"no budget row");
+    NSTimeInterval before = [NSDate date].timeIntervalSince1970;
+    NSInteger n = [a noteRebuildFailureForTaskId:@"t" contentKey:@"k" account:@"acct" delay:^NSTimeInterval(NSInteger f) { return f * 100; }];
+    CHECK(n == 1, @"first failure");
+    n = [b noteRebuildFailureForTaskId:@"t" contentKey:@"k" account:@"acct" delay:^NSTimeInterval(NSInteger f) { return f * 100; }];
+    CHECK(n == 2, @"counted across processes");
+    CHECK([a rebuildFailuresForTaskId:@"t" contentKey:@"k" nextAllowedAt:&next] == 2 && next >= before + 200, @"next allowed %f", next - before);
+    CHECK([a rebuildFailuresForTaskId:@"t" contentKey:@"other" nextAllowedAt:NULL] == 0, @"new content, new row");
+    [a clearRebuildBudgetForTaskId:@"t"];
+    CHECK([b rebuildFailuresForTaskId:@"t" contentKey:@"k" nextAllowedAt:NULL] == 0, @"cleared on success");
+    [a noteRebuildFailureForTaskId:@"t" contentKey:@"k" account:@"acct" delay:^NSTimeInterval(NSInteger f) { return 0; }];
+    [a pruneRebuildBudgetOlderThan:3600];
+    CHECK([a rebuildFailuresForTaskId:@"t" contentKey:@"k" nextAllowedAt:NULL] == 1, @"fresh row kept");
+    [a pruneRebuildBudgetOlderThan:-1];
+    CHECK([a rebuildFailuresForTaskId:@"t" contentKey:@"k" nextAllowedAt:NULL] == 0, @"old row pruned");
+    [a noteRebuildFailureForTaskId:@"t" contentKey:@"k" account:@"acct" delay:^NSTimeInterval(NSInteger f) { return 0; }];
+    [a deleteAllForAccount:@"acct"];
+    CHECK([a rebuildFailuresForTaskId:@"t" contentKey:@"k" nextAllowedAt:NULL] == 0, @"deleted with the account");
+
+    // Cooldown: shared, only ever later, streak counted.
+    NSInteger streak = -1;
+    CHECK([a throttledUntilForAccount:@"acct" streak:&streak] == 0 && streak == 0, @"no cooldown");
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval until = [a noteThrottledForAccount:@"acct" delay:^NSTimeInterval(NSInteger s) { return 3600; }];
+    CHECK(until >= now + 3599, @"one hour");
+    NSTimeInterval later = [b noteThrottledForAccount:@"acct" delay:^NSTimeInterval(NSInteger s) { return 60; }];
+    CHECK(later == until, @"a shorter Retry-After does not shorten it");
+    CHECK([a throttledUntilForAccount:@"acct" streak:&streak] == until && streak == 2, @"streak %ld", (long)streak);
+    [b clearThrottleStreakForAccount:@"acct"];
+    CHECK([a throttledUntilForAccount:@"acct" streak:&streak] == until && streak == 0, @"success clears the streak, not the cooldown");
+    CHECK([a throttledUntilForAccount:@"other" streak:NULL] == 0, @"per account");
+
+    // Final sends survive a restart.
+    SeafResumableUploadRecord *r = NewRecord(@"sends", @"f.bin", @"run");
+    CHECK([a insertAttempt:r replaced:nil] == SeafResumableClaimGranted, @"insert");
+    r.finalSends = 2;
+    CHECK([a saveRecord:r], @"save");
+    CHECK([b recordWithAttemptId:r.attemptId].finalSends == 2, @"final sends persisted");
+    CHECK(((SeafResumableUploadRecord *)[[b recordWithAttemptId:r.attemptId] copy]).finalSends == 2, @"final sends copied");
+}
+
+static void testHardeningMigration(NSString *dir)
+{
+    // An account_flags table from before the cooldown columns.
+    NSString *path = [dir stringByAppendingPathComponent:@"old-flags.sqlite"];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    sqlite3 *db = NULL;
+    sqlite3_open(path.fileSystemRepresentation, &db);
+    CHECK(sqlite3_exec(db, "CREATE TABLE account_flags (account TEXT PRIMARY KEY, not_enabled_until REAL NOT NULL DEFAULT 0, "
+                       "disabled_until REAL NOT NULL DEFAULT 0, disabled_version TEXT, disabled_reason TEXT, "
+                       "regressions TEXT NOT NULL DEFAULT '');"
+                       "INSERT INTO account_flags (account, disabled_reason) VALUES ('acct', 'x');", NULL, NULL, NULL) == SQLITE_OK, @"old flags");
+    sqlite3_close(db);
+    SeafResumableUploadStore *store = [[SeafResumableUploadStore alloc] initWithPath:path];
+    CHECK(store != nil, @"opens");
+    CHECK([store throttledUntilForAccount:@"acct" streak:NULL] == 0, @"default cooldown");
+    CHECK([store noteThrottledForAccount:@"acct" delay:^NSTimeInterval(NSInteger s) { return 30; }] > 0, @"cooldown after migration");
+    CHECK([store rebuildFailuresForTaskId:@"t" contentKey:@"k" nextAllowedAt:NULL] == 0, @"budget table created");
+}
+
+/// A record for `data` cut into `chunk`-byte segments, in `state`, with the first `hashed` segment hashes.
+static SeafResumableUploadRecord *DigestRecord(NSData *data, long long chunk, SeafResumableState state, NSInteger hashed,
+                                               NSString *identity)
+{
+    SeafResumableUploadRecord *r = NewRecord(@"cmp", @"f.bin", @"run");
+    r.fileSize = (long long)data.length;
+    r.chunkSize = chunk;
+    r.lastModify = @"2026-11-24T10:00:00+08:00";
+    r.state = state;
+    r.fileIdentity = identity;
+    NSMutableArray *hashes = [NSMutableArray array];
+    for (NSInteger i = 0; i < hashed; i++) {
+        long long start = (long long)i * chunk;
+        [hashes addObject:SHA1Hex([data subdataWithRange:NSMakeRange((NSUInteger)start, (NSUInteger)MIN(chunk, (long long)data.length - start))])];
+    }
+    r.chunkHashes = hashes;
+    r.confirmedOffset = MIN((long long)hashed * chunk, (long long)data.length);
+    return r;
+}
+
+static void testContentCompare(NSString *dir)
+{
+    // The compare runs with the real segment size; three segments plus a tail.
+    long long chunk = SeafResumableChunkSize;
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)(chunk * 3 + 1000)];
+    arc4random_buf(data.mutableBytes, data.length);
+    NSString *path = [dir stringByAppendingPathComponent:@"compare.bin"];
+    NSString *copy = [dir stringByAppendingPathComponent:@"compare-copy.bin"];
+    [data writeToFile:path atomically:NO];
+    [[NSFileManager defaultManager] removeItemAtPath:copy error:nil];
+    [[NSFileManager defaultManager] copyItemAtPath:path toPath:copy error:nil];
+    NSString *identity = [SeafChunkRequestBuilder fileIdentityAtPath:path];
+    NSString *lm = @"2026-11-24T10:00:00+08:00";
+    long long size = (long long)data.length;
+    NSString *why = nil, *now = nil;
+
+    // Coverage (§3.5): which hashes a state needs.
+    NSInteger count = -1; BOOL inflight = YES;
+    SeafResumableUploadRecord *up = DigestRecord(data, chunk, SeafResumableStateUploading, 2, identity);
+    CHECK([P digestCoverageForRecord:up hashCount:&count inflight:&inflight] && count == 2 && !inflight, @"uploading: confirmed");
+    SeafResumableUploadRecord *fp = DigestRecord(data, chunk, SeafResumableStateFinalPending, 3, identity);
+    fp.inflightEnd = size;
+    fp.inflightHash = SHA1Hex([data subdataWithRange:NSMakeRange((NSUInteger)(chunk * 3), 1000)]);
+    CHECK([P digestCoverageForRecord:fp hashCount:&count inflight:&inflight] && count == 3 && inflight, @"final_pending: plus in flight");
+    SeafResumableUploadRecord *fpNoHash = [fp copy];
+    fpNoHash.inflightHash = nil;
+    CHECK(![P digestCoverageForRecord:fpNoHash hashCount:NULL inflight:NULL], @"final_pending without in-flight hash");
+    SeafResumableUploadRecord *done = DigestRecord(data, chunk, SeafResumableStateDone, 4, identity);
+    CHECK([P digestCoverageForRecord:done hashCount:&count inflight:&inflight] && count == 4 && !inflight, @"done: whole file");
+    SeafResumableUploadRecord *oldDone = DigestRecord(data, chunk, SeafResumableStateDone, 3, identity);
+    CHECK(![P digestCoverageForRecord:oldDone hashCount:NULL inflight:NULL], @"done missing the last hash");
+
+    // Step 1: size, segment size, last_modify.
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:path fileSize:size + 1 lastModify:lm toRecord:done reason:&why identity:NULL] == SeafResumableContentDifferent, @"size");
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:path fileSize:size lastModify:@"2026-11-24T10:00:01+08:00" toRecord:done reason:&why identity:NULL] == SeafResumableContentDifferent, @"last_modify");
+    // Step 2: same identity.
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:path fileSize:size lastModify:lm toRecord:oldDone reason:&why identity:&now] == SeafResumableContentSame
+          && [now isEqualToString:identity], @"same identity is same, even with an old digest");
+    // Step 3: new identity, same bytes.
+    now = nil;
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:copy fileSize:size lastModify:lm toRecord:done reason:&why identity:&now] == SeafResumableContentSame
+          && now.length > 0 && ![now isEqualToString:identity], @"copy is same, with its own identity");
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:copy fileSize:size lastModify:lm toRecord:fp reason:&why identity:NULL] == SeafResumableContentSame, @"final_pending copy");
+    why = nil;
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:copy fileSize:size lastModify:lm toRecord:oldDone reason:&why identity:NULL] == SeafResumableContentDifferent
+          && [why isEqualToString:@"digest-incomplete"], @"old digest cannot prove a copy: %@", why);
+
+    // Only the in-flight final segment changed: a final_pending record must see it.
+    NSMutableData *tail = [data mutableCopy];
+    ((uint8_t *)tail.mutableBytes)[tail.length - 10] ^= 0xff;
+    NSString *tailPath = [dir stringByAppendingPathComponent:@"compare-tail.bin"];
+    [tail writeToFile:tailPath atomically:NO];
+    why = nil;
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:tailPath fileSize:size lastModify:lm toRecord:fp reason:&why identity:NULL] == SeafResumableContentDifferent
+          && [why isEqualToString:@"in-flight-changed"], @"tail change seen: %@", why);
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:tailPath fileSize:size lastModify:lm toRecord:up reason:&why identity:NULL] == SeafResumableContentSame,
+          @"uploading only relies on its confirmed segments");
+    // A change inside a confirmed segment.
+    NSMutableData *mid = [data mutableCopy];
+    ((uint8_t *)mid.mutableBytes)[chunk / 2] ^= 0xff;
+    NSString *midPath = [dir stringByAppendingPathComponent:@"compare-mid.bin"];
+    [mid writeToFile:midPath atomically:NO];
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:midPath fileSize:size lastModify:lm toRecord:up reason:&why identity:NULL] == SeafResumableContentDifferent, @"mid change");
+    // Unreadable: unknown, not different.
+    NSString *gone = [dir stringByAppendingPathComponent:@"compare-gone.bin"];
+    [[NSFileManager defaultManager] removeItemAtPath:gone error:nil];
+    why = nil;
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:gone fileSize:size lastModify:lm toRecord:done reason:&why identity:NULL] == SeafResumableContentUnknown
+          && [why isEqualToString:@"content-unreadable"], @"missing file is unknown");
+    NSString *shortPath = [dir stringByAppendingPathComponent:@"compare-short.bin"];
+    [[data subdataWithRange:NSMakeRange(0, (NSUInteger)chunk)] writeToFile:shortPath atomically:NO];
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:shortPath fileSize:size lastModify:lm toRecord:done reason:&why identity:NULL] == SeafResumableContentUnknown,
+          @"short file is unknown");
+
+    // §3.7: what the extension does with a receipt.
+    CHECK([P receiptUseForMatch:SeafResumableContentSame hasContent:YES] == SeafResumableReceiptAdopt, @"adopt same");
+    CHECK([P receiptUseForMatch:SeafResumableContentDifferent hasContent:YES] == SeafResumableReceiptUploadNew, @"different uploads");
+    CHECK([P receiptUseForMatch:SeafResumableContentUnknown hasContent:YES] == SeafResumableReceiptRetryLater, @"unknown retries");
+    CHECK([P receiptUseForMatch:SeafResumableContentDifferent hasContent:NO] == SeafResumableReceiptAdopt, @"no content: as before");
+    for (NSString *f in @[path, copy, tailPath, midPath, shortPath]) [[NSFileManager defaultManager] removeItemAtPath:f error:nil];
+}
+
+static void testRangeResponse(void)
+{
+    // §3.10: decided from the headers, before the body.
+    CHECK([P isRangeResponseWithStatus:206 contentRange:@"bytes 100-163/9000" expectedLength:64 offset:100 length:64], @"exact range");
+    CHECK([P isRangeResponseWithStatus:206 contentRange:@"bytes 100-163/*" expectedLength:-1 offset:100 length:64], @"unknown total and length");
+    CHECK(![P isRangeResponseWithStatus:200 contentRange:nil expectedLength:9000 offset:100 length:64], @"200 whole file");
+    CHECK(![P isRangeResponseWithStatus:206 contentRange:@"bytes 0-8999/9000" expectedLength:9000 offset:100 length:64], @"other range");
+    CHECK(![P isRangeResponseWithStatus:206 contentRange:@"bytes 100-163/9000" expectedLength:9000 offset:100 length:64], @"too long a body");
+    CHECK(![P isRangeResponseWithStatus:206 contentRange:nil expectedLength:64 offset:100 length:64], @"no Content-Range");
+    CHECK(![P isRangeResponseWithStatus:206 contentRange:@"bytes 100-x/9000" expectedLength:64 offset:100 length:64], @"garbage");
+    CHECK([P isRangeResponseWithStatus:206 contentRange:@"BYTES 100-163/9000" expectedLength:64 offset:100 length:64], @"case");
+}
+
+/// What AFNetworking hands back for a refused request, optionally with the body.
+static NSError *AFError(NSInteger status, NSString *body)
+{
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[@"com.alamofire.serialization.response.error.response"] =
+        [[NSHTTPURLResponse alloc] initWithURL:[NSURL URLWithString:@"https://example.invalid/upload"] statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:nil];
+    if (body) info[@"com.alamofire.serialization.response.error.data"] = [body dataUsingEncoding:NSUTF8StringEncoding];
+    return [NSError errorWithDomain:@"com.alamofire.error.serialization.response" code:-1011 userInfo:info];
+}
+
+static void testPermanentUploadErrors(void)
+{
+    // A single-request upload refused for good is not sent again.
+    CHECK([P isPermanentUploadError:AFError(443, @"Out of quota.\n")], @"quota");
+    CHECK([P isPermanentUploadError:AFError(442, nil)], @"too large");
+    CHECK([P isPermanentUploadError:AFError(440, nil)], @"invalid name");
+    CHECK([P isPermanentUploadError:AFError(404, nil)], @"folder gone");
+    CHECK([P isPermanentUploadError:AFError(507, nil)], @"507");
+    CHECK([P isPermanentUploadError:AFError(403, @"{\"error_msg\": \"Permission denied.\"}")], @"no permission");
+    CHECK([P isPermanentUploadError:AFError(520, @"{\"error_msg\": \"Above quota\"}")], @"520 quota");
+    // Plain text: JSON parse failure on top, the response underneath.
+    NSError *plain = [NSError errorWithDomain:NSCocoaErrorDomain code:3840 userInfo:@{NSUnderlyingErrorKey: AFError(443, @"Out of quota.\n")}];
+    CHECK([P isPermanentUploadError:plain], @"plain-text quota");
+    // Worth another try.
+    CHECK(![P isPermanentUploadError:AFError(403, @"Access token not found\n")], @"expired upload link");
+    CHECK(![P isPermanentUploadError:AFError(520, @"{\"error_msg\": \"Internal error\"}")], @"520 other");
+    for (NSNumber *code in @[@400, @401, @408, @409, @429, @500, @502]) {
+        CHECK(![P isPermanentUploadError:AFError(code.integerValue, nil)], @"%@ is retried", code);
+    }
+    CHECK(![P isPermanentUploadError:URLError(NSURLErrorTimedOut)], @"timeout");
+    CHECK(![P isPermanentUploadError:nil], @"no error");
+    NSError *wrapped = [NSError errorWithDomain:SeafResumableErrorDomain code:SeafResumableErrorRetryable
+                                       userInfo:@{NSUnderlyingErrorKey: AFError(500, nil)}];
+    CHECK(![P isPermanentUploadError:wrapped], @"a retryable session error over a 500");
+}
+
+static void testReviewFixes(NSString *dir)
+{
+    NSString *path = [dir stringByAppendingPathComponent:@"review.sqlite"];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    SeafResumableUploadStore *a = [[SeafResumableUploadStore alloc] initWithPath:path];
+    SeafResumableUploadStore *b = [[SeafResumableUploadStore alloc] initWithPath:path];
+    NSTimeInterval (^tenMinutes)(NSInteger) = ^NSTimeInterval(NSInteger f) { return 600; };
+
+    // P1-3: abandon, tombstone and count in one transaction, only for the owner, once.
+    SeafResumableUploadRecord *r = NewRecord(@"atomic", @"a.bin", @"run-a");
+    r.state = SeafResumableStateFinalPending;
+    CHECK([a insertAttempt:r replaced:nil] == SeafResumableClaimGranted, @"insert");
+    SeafResumableUploadRecord *intruder = [r copy];
+    intruder.runToken = @"run-other";
+    CHECK([b abandonFailedCommit:intruder reason:@"x" tombstoneUntil:1e10 contentKey:@"k" delay:tenMinutes] == 0, @"not the owner: nothing");
+    CHECK([a recordForTaskId:@"atomic"].isActive && [a rebuildFailuresForTaskId:@"atomic" contentKey:@"k" nextAllowedAt:NULL] == 0
+          && [a tombstonesForAccount:@"acct"].count == 0, @"not the owner changes nothing");
+    CHECK([a abandonFailedCommit:r reason:@"final-not-committed" tombstoneUntil:1e10 contentKey:@"k" delay:tenMinutes] == 1, @"counted");
+    SeafResumableUploadRecord *after = [b recordWithAttemptId:r.attemptId];
+    CHECK(after.state == SeafResumableStateAbandoned && [after.reason isEqualToString:@"final-not-committed"], @"abandoned: %@", after);
+    CHECK([b rebuildFailuresForTaskId:@"atomic" contentKey:@"k" nextAllowedAt:NULL] == 1, @"count visible to another process");
+    CHECK([b tombstonesForAccount:@"acct"].count == 1, @"tombstone with it");
+    CHECK([a abandonFailedCommit:r reason:@"again" tombstoneUntil:0 contentKey:@"k" delay:tenMinutes] == 0
+          && [a rebuildFailuresForTaskId:@"atomic" contentKey:@"k" nextAllowedAt:NULL] == 1, @"a second call counts nothing");
+
+    // The insert checks the budget in its own transaction.
+    SeafResumableUploadRecord *next = NewRecord(@"atomic", @"a.bin", @"run-b");
+    CHECK([b insertAttempt:next budgetKey:@"k" replaced:nil] == SeafResumableClaimBudgetBlocked, @"waiting after a failure");
+    CHECK([b recordForTaskId:@"atomic"] == nil || ![b recordForTaskId:@"atomic"].isActive, @"nothing inserted");
+    CHECK([b insertAttempt:next budgetKey:@"other-content" replaced:nil] == SeafResumableClaimGranted, @"other content may start");
+    SeafResumableUploadRecord *done3 = NewRecord(@"spent", @"s.bin", @"run-c");
+    for (int i = 0; i < 3; i++) [a noteRebuildFailureForTaskId:@"spent" contentKey:@"k" account:@"acct" delay:^NSTimeInterval(NSInteger f) { return -1; }];
+    CHECK([a insertAttempt:done3 budgetKey:@"k" replaced:nil] == SeafResumableClaimBudgetBlocked, @"exhausted, even after the wait");
+
+    // P1-2: one gate for every way of sending.
+    NSTimeInterval wait = -1;
+    CHECK([a uploadDecisionForAccount:@"acct" taskId:@"fresh" contentKey:@"k" retryAfter:&wait] == SeafResumableRebuildAllowed, @"nothing holds back");
+    CHECK([a uploadDecisionForAccount:@"acct" taskId:@"atomic" contentKey:@"k" retryAfter:&wait] == SeafResumableRebuildWait
+          && wait > 590 && wait <= 600, @"budget wait %f", wait);
+    CHECK([a uploadDecisionForAccount:@"acct" taskId:@"spent" contentKey:@"k" retryAfter:NULL] == SeafResumableRebuildExhausted, @"exhausted");
+    [a noteThrottledForAccount:@"acct" delay:^NSTimeInterval(NSInteger s) { return 1200; }];
+    CHECK([a uploadDecisionForAccount:@"acct" taskId:@"fresh" contentKey:@"k" retryAfter:&wait] == SeafResumableRebuildWait
+          && wait > 1190, @"cooldown %f", wait);
+    CHECK([a uploadDecisionForAccount:@"acct" taskId:@"atomic" contentKey:@"k" retryAfter:&wait] == SeafResumableRebuildWait
+          && wait > 1190, @"the longer of cooldown and budget");
+    CHECK([a uploadDecisionForAccount:@"acct" taskId:@"spent" contentKey:@"k" retryAfter:NULL] == SeafResumableRebuildExhausted, @"exhausted wins");
+    CHECK([a uploadDecisionForAccount:@"other" taskId:nil contentKey:nil retryAfter:NULL] == SeafResumableRebuildAllowed, @"other account");
+
+    // P1-1: a file that grew since the caller took its size is never "same".
+    long long chunk = SeafResumableChunkSize;
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)(chunk + 100)];
+    arc4random_buf(data.mutableBytes, data.length);
+    NSString *file = [dir stringByAppendingPathComponent:@"grow.bin"];
+    [data writeToFile:file atomically:NO];
+    SeafResumableUploadRecord *up = DigestRecord(data, chunk, SeafResumableStateUploading, 1, [SeafChunkRequestBuilder fileIdentityAtPath:file]);
+    NSString *why = nil;
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:file fileSize:(long long)data.length lastModify:up.lastModify toRecord:up reason:&why identity:NULL]
+          == SeafResumableContentSame, @"before");
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:file];
+    [fh seekToEndOfFile];
+    [fh writeData:[@"12345678" dataUsingEncoding:NSUTF8StringEncoding]];
+    [fh closeFile];
+    why = nil;
+    CHECK([SeafChunkRequestBuilder compareFileAtPath:file fileSize:(long long)data.length lastModify:up.lastModify toRecord:up reason:&why identity:NULL]
+          == SeafResumableContentUnknown && [why isEqualToString:@"source-changed"], @"appended 8 bytes: %@", why);
+    [[NSFileManager defaultManager] removeItemAtPath:file error:nil];
+}
+
+/// PR #564 review: staging names hidden from listings, claims that continue
+/// from what they found.
+static void testPR564Fixes(NSString *dir)
+{
+    // Only names the client makes count as staging names, whatever the target.
+    NSString *hex = @"0123456789abcdef";
+    for (NSString *target in @[@"IMG_0001.MOV", @"README", @"a.文档", @"a.abcdefghijklmnopq", @"x.tar.gz", @".hidden"]) {
+        NSString *made = [P stagingNameForTargetName:target randomHex:hex];
+        NSString *random = [P stagingNameForTargetName:target];
+        CHECK([P isStagingName:made] && [P isStagingName:random], @"generated for %@: %@ %@", target, made, random);
+        NSString *renamed = made.pathExtension.length > 0
+            ? [NSString stringWithFormat:@"%@ (2).%@", made.stringByDeletingPathExtension, made.pathExtension]
+            : [made stringByAppendingString:@" (2)"];
+        CHECK([P isStagingName:renamed], @"auto-renamed %@", renamed);
+    }
+    NSArray *userNames = @[@".seafile-upload-notes.txt", @".seafile-upload-", @".seafile-upload-x",
+                           @".seafile-upload-0123456789ABCDEF.mov", @".seafile-upload-0123456789abcde.mov",
+                           @".seafile-upload-0123456789abcdef0.mov", @".seafile-upload-0123456789abcdef.mov.bak",
+                           @".seafile-upload-0123456789abcdef (x).mov", @".seafile-upload-0123456789abcdef copy.mov",
+                           @".seafile-upload-0123456789abcdef.abcdefghijklmnopq", @".seafile-upload-0123456789abcdef.文档",
+                           @"a.seafile-upload-0123456789abcdef", @".seafile-upload-0123456789abcdef\n"];
+    for (NSString *name in userNames) {
+        CHECK(![P isStagingName:name], @"user file %@ is not a staging name", name);
+    }
+    CHECK(![P isCommittedName:@".seafile-upload-0123456789abcdef.mov" forStagingName:@".seafile-upload-notes.mov"],
+          @"a record whose staging name is not one of ours deletes nothing");
+
+    NSString *path = [dir stringByAppendingPathComponent:@"pr564.sqlite"];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    SeafResumableUploadStore *a = [[SeafResumableUploadStore alloc] initWithPath:path];   // the execution that moves on
+    SeafResumableUploadStore *b = [[SeafResumableUploadStore alloc] initWithPath:path];   // the one taking over
+
+    // Read, then moved on and released by the other execution, then claimed:
+    // the claim gives the state it took over, not the earlier read.
+    SeafResumableUploadRecord *r = NewRecord(@"behind", @"a.bin", @"run-a");
+    CHECK([a insertAttempt:r replaced:nil] == SeafResumableClaimGranted, @"insert");
+    SeafResumableUploadRecord *firstLook = [b recordForTaskId:@"behind"];
+    r.state = SeafResumableStateCommitted;
+    r.confirmedOffset = 100;
+    r.stagingCommitted = YES;
+    r.committedName = r.stagingName;
+    CHECK([a saveRecord:r], @"committed");
+    [a releaseAttempt:r.attemptId runToken:@"run-a"];
+    SeafResumableUploadRecord *current = nil;
+    CHECK([b claimAttempt:firstLook.attemptId runToken:@"run-b" current:&current] == SeafResumableClaimGranted, @"claim");
+    CHECK(firstLook.state == SeafResumableStateUploading && current.state == SeafResumableStateCommitted
+          && current.confirmedOffset == 100 && current.stagingCommitted && [current.committedName isEqualToString:r.stagingName],
+          @"the claim's own state: %@", current);
+    CHECK([current.runToken isEqualToString:@"run-b"], @"carries the new owner's token");
+    CHECK([b saveRecord:current] && [a recordWithAttemptId:r.attemptId].state == SeafResumableStateCommitted
+          && [a recordWithAttemptId:r.attemptId].stagingCommitted, @"saving it keeps the commit");
+    current = nil;
+    CHECK([a claimAttempt:r.attemptId runToken:@"run-c" current:&current] == SeafResumableClaimBusy
+          && [current.runToken isEqualToString:@"run-b"], @"busy: the live owner's row");
+    [b deleteAttempt:r.attemptId];
+
+    // Published between the read and the claim: gone, as done.
+    SeafResumableUploadRecord *d = NewRecord(@"published", @"d.bin", @"run-a");
+    CHECK([a insertAttempt:d replaced:nil] == SeafResumableClaimGranted, @"insert");
+    SeafResumableUploadRecord *before = [b recordForTaskId:@"published"];
+    d.state = SeafResumableStateDone;
+    d.finalName = @"d.bin";
+    d.oid = @"0123456789012345678901234567890123456789";
+    CHECK([a saveRecord:d], @"done");
+    [a releaseAttempt:d.attemptId runToken:@"run-a"];
+    current = nil;
+    CHECK([b claimAttempt:before.attemptId runToken:@"run-b" current:&current] == SeafResumableClaimGone
+          && current.state == SeafResumableStateDone && [current.finalName isEqualToString:@"d.bin"], @"gone as done: %@", current);
+    CHECK([b recordWithAttemptId:d.attemptId].runToken.length == 0, @"a gone claim takes nothing");
+    [a acknowledgeTaskId:@"published"];
+    current = d;
+    CHECK([b claimAttempt:d.attemptId runToken:@"run-b" current:&current] == SeafResumableClaimGone && current == nil, @"deleted: nil");
+}
+
+/// Moves an attempt's update and heartbeat times back, through a connection of its own.
+static void Backdate(NSString *path, NSString *attemptId, NSTimeInterval seconds)
+{
+    sqlite3 *db = NULL;
+    if (sqlite3_open(path.fileSystemRepresentation, &db) != SQLITE_OK) return;
+    sqlite3_busy_timeout(db, 5000);
+    NSString *sql = [NSString stringWithFormat:@"UPDATE attempts SET updated_at = updated_at - %f, heartbeat_at = heartbeat_at - %f "
+                     @"WHERE attempt_id = '%@'", seconds, seconds, attemptId];
+    sqlite3_exec(db, sql.UTF8String, NULL, NULL, NULL);
+    sqlite3_close(db);
+}
+
+/// PR #564 review, second part: results only once committed; abandons only by
+/// the owner, or by the sweeper on the row as it is now.
+static void testPR564StoreFixes(NSString *dir)
+{
+    NSString *path = [dir stringByAppendingPathComponent:@"pr564-store.sqlite"];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    SeafResumableUploadStore *a = [[SeafResumableUploadStore alloc] initWithPath:path];
+    SeafResumableUploadStore *b = [[SeafResumableUploadStore alloc] initWithPath:path];   // another process
+    BOOL storeFailed = NO;
+
+    // A COMMIT that fails (full disk, I/O error) reports failure, never success.
+    SeafResumableUploadRecord *r = NewRecord(@"commit", @"c.bin", @"run-a");
+    CHECK([a insertAttempt:r replaced:nil] == SeafResumableClaimGranted, @"insert");
+    [a setCommitsFailForTesting:YES];
+    r.confirmedOffset = 64;
+    storeFailed = NO;
+    CHECK(![a saveRecord:r storeFailed:&storeFailed] && storeFailed, @"save: not committed");
+    CHECK([b recordWithAttemptId:r.attemptId].confirmedOffset == 0, @"nothing written");
+    storeFailed = NO;
+    CHECK(![a heartbeatAttempt:r.attemptId runToken:@"run-a" storeFailed:&storeFailed] && storeFailed, @"heartbeat: not committed");
+    SeafResumableUploadRecord *current = nil;
+    CHECK([a claimAttempt:r.attemptId runToken:@"run-a" current:&current] == SeafResumableClaimFailed && current, @"claim: not granted");
+    storeFailed = NO;
+    CHECK(![a abandonAttempt:r.attemptId reason:@"x" runToken:@"run-a" storeFailed:&storeFailed] && storeFailed, @"abandon: not committed");
+    CHECK([b recordWithAttemptId:r.attemptId].isActive, @"still active");
+    CHECK([a abandonAttemptIfStillAbandonable:r.attemptId reason:@"x" now:[NSDate date].timeIntervalSince1970 + 8 * 86400] == NO,
+          @"sweeper abandon: not committed");
+    [a setCommitsFailForTesting:NO];
+    storeFailed = YES;
+    CHECK([a saveRecord:r storeFailed:&storeFailed] && !storeFailed && [b recordWithAttemptId:r.attemptId].confirmedOffset == 64, @"saves again");
+    CHECK([a saveRecord:r] && [a heartbeatAttempt:r.attemptId runToken:@"run-a"], @"old selectors");
+
+    // Lost to another execution: NO, but not a store failure.
+    SeafResumableUploadRecord *intruder = [r copy];
+    intruder.runToken = @"run-other";
+    storeFailed = YES;
+    CHECK(![b saveRecord:intruder storeFailed:&storeFailed] && !storeFailed, @"save without ownership");
+    storeFailed = YES;
+    CHECK(![b heartbeatAttempt:r.attemptId runToken:@"run-other" storeFailed:&storeFailed] && !storeFailed, @"heartbeat without ownership");
+
+    // Only the owner abandons.
+    storeFailed = YES;
+    CHECK(![b abandonAttempt:r.attemptId reason:@"x" runToken:@"run-other" storeFailed:&storeFailed] && !storeFailed, @"not the owner");
+    CHECK([b recordWithAttemptId:r.attemptId].isActive && [[b recordWithAttemptId:r.attemptId].runToken isEqualToString:@"run-a"],
+          @"untouched");
+    CHECK([a abandonAttempt:r.attemptId reason:@"terminal" runToken:@"run-a" storeFailed:NULL], @"owner abandons");
+    SeafResumableUploadRecord *gone = [b recordWithAttemptId:r.attemptId];
+    CHECK(gone.state == SeafResumableStateAbandoned && gone.runToken.length == 0 && [gone.reason isEqualToString:@"terminal"], @"abandoned: %@", gone);
+    CHECK(![a abandonAttempt:r.attemptId reason:@"again" runToken:@"run-a" storeFailed:NULL], @"only once");
+    CHECK(![a abandonAttempt:r.attemptId reason:@"x" runToken:@"" storeFailed:NULL], @"no token");
+
+    // The sweeper: an expired attempt nobody touched is abandoned...
+    NSTimeInterval eightDays = 8 * 86400;
+    SeafResumableUploadRecord *old = NewRecord(@"old", @"o.bin", @"run-old");
+    CHECK([a insertAttempt:old replaced:nil] == SeafResumableClaimGranted, @"insert old");
+    Backdate(path, old.attemptId, eightDays);
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    SeafResumableUploadRecord *seen = [b recordWithAttemptId:old.attemptId];
+    CHECK([P sweepActionForRecord:seen live:[b isRecordLive:seen now:now] now:now reason:NULL] == SeafResumableSweepAbandon, @"expired");
+    CHECK([b abandonAttemptIfStillAbandonable:old.attemptId reason:@"expired" now:now], @"abandoned");
+    CHECK([a recordWithAttemptId:old.attemptId].state == SeafResumableStateAbandoned, @"state");
+
+    // ...but not one the task took back after the sweeper looked.
+    SeafResumableUploadRecord *back = NewRecord(@"back", @"k.bin", @"run-dead");
+    CHECK([a insertAttempt:back replaced:nil] == SeafResumableClaimGranted, @"insert back");
+    Backdate(path, back.attemptId, eightDays);
+    now = [NSDate date].timeIntervalSince1970;
+    SeafResumableUploadRecord *snapshot = [b recordWithAttemptId:back.attemptId];
+    CHECK([P sweepActionForRecord:snapshot live:[b isRecordLive:snapshot now:now] now:now reason:NULL] == SeafResumableSweepAbandon,
+          @"the snapshot says abandon");
+    CHECK([a claimAttempt:back.attemptId runToken:@"run-new"] == SeafResumableClaimGranted, @"the task comes back");
+    CHECK(![b abandonAttemptIfStillAbandonable:back.attemptId reason:@"expired" now:[NSDate date].timeIntervalSince1970], @"left alone");
+    SeafResumableUploadRecord *kept = [a recordWithAttemptId:back.attemptId];
+    CHECK(kept.isActive && [kept.runToken isEqualToString:@"run-new"], @"still the new owner's: %@", kept);
+    CHECK(![b abandonAttemptIfStillAbandonable:@"no-such-attempt" reason:@"x" now:now], @"missing");
+}
+
 int main(int argc, const char *argv[])
 {
     @autoreleasepool {
@@ -468,6 +1008,17 @@ int main(int argc, const char *argv[])
         testStore(dir);
         testStoreMigration(dir);
         testBuilder(dir);
+        testStatusClasses();
+        testCooldownPolicy();
+        testBudgetPolicy();
+        testHardeningStore(dir);
+        testHardeningMigration(dir);
+        testContentCompare(dir);
+        testRangeResponse();
+        testPermanentUploadErrors();
+        testReviewFixes(dir);
+        testPR564Fixes(dir);
+        testPR564StoreFixes(dir);
         NSLog(@"%d checks, %d failures", gChecks, gFailures);
         return gFailures == 0 ? 0 : 1;
     }

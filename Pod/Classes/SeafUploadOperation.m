@@ -18,6 +18,7 @@
 #import "SeafUploadFileModel.h"
 #import "SeafResumableUploadSession.h"
 #import "SeafResumableUploadPolicy.h"
+#import "SeafResumableUploadStore.h"
 #import "SeafConnection+ResumableUpload.h"
 
 // Time interval (in seconds) after which encrypted repo password should be refreshed on server
@@ -25,17 +26,24 @@
 
 @interface SeafUploadOperation ()
 /// The resumable session of the current attempt, if this file is segmented.
+/// Read and written under `_sessionLock` only (-cancel, -adoptResumableSession:).
 @property (nonatomic, strong) SeafResumableUploadSession *resumableSession;
 /// Set when the server refused the upload for good: the operation does not retry it.
 @property (nonatomic, assign) BOOL terminalFailure;
 @end
 
 @implementation SeafUploadOperation
+{
+    /// Orders -cancel against handing a new session over. Its own lock, not
+    /// self: -completeOperation sends KVO notifications while holding self.
+    NSObject *_sessionLock;
+}
 
 - (instancetype)initWithUploadFile:(SeafUploadFile *)uploadFile
 {
     if (self = [super init]) {
         _uploadFile = uploadFile;
+        _sessionLock = [NSObject new];
 
         _retryCount = 0;
         self.maxRetryCount = uploadFile.retryable ? DEFAULT_RETRYCOUNT : 0;
@@ -120,7 +128,13 @@
 - (void)cancel
 {
     [super cancel];
-    [self.resumableSession cancel];
+    // After the flag is set: a session handed over from now on is refused
+    // (-adoptResumableSession:), one handed over before is found here.
+    SeafResumableUploadSession *session = nil;
+    @synchronized (_sessionLock) {
+        session = _resumableSession;
+    }
+    [session cancel];
 
     if (self.isExecuting && !self.operationCompleted) {
         // create cancel NSError
@@ -205,11 +219,68 @@
 - (void)doUpload:(SeafConnection *)connection repo:(NSString *)repoId path:(NSString *)uploadpath
 {
     if (self.isCancelled) return;
+    [self refreshSourceSnapshot];
+    // Before choosing how to send: the account's cooldown and the task's rebuild
+    // budget hold either way, so turning segmenting off never lifts them.
+    if ([self finishIfUploadHeldBack:connection]) return;
     if ([self shouldUploadResumably:connection repo:repoId]) {
         [self resumableUpload:connection repo:repoId path:uploadpath];
         return;
     }
     [self singleRequestUpload:connection repo:repoId path:uploadpath];
+}
+
+/// The size (and, for a plain file, the modification time) of what is sent, read
+/// again before every execution: a file that changed since the task was queued,
+/// or since the last try, is sent as it is now (hardening review, P1).
+- (void)refreshSourceSnapshot
+{
+    SeafUploadFile *ufile = self.uploadFile;
+    NSDictionary *attrs = ufile.lpath ? [[NSFileManager defaultManager] attributesOfItemAtPath:ufile.lpath error:nil] : nil;
+    if (!attrs) return;
+    long long size = (long long)attrs.fileSize;
+    if (size != ufile.model.filesize) {
+        Debug(@"%@ is %lld bytes now, was %lld", ufile.name, size, ufile.model.filesize);
+        ufile.model.filesize = size;
+    }
+    // Photos send the asset's date, not the exported file's.
+    if (!ufile.model.asset && !ufile.uploadFileAutoSync && attrs.fileModificationDate) {
+        ufile.lastModified = attrs.fileModificationDate;
+    }
+}
+
+/// Ends the execution without sending anything while the account cools down or
+/// the task's content may not be uploaded again yet; YES when it did.
+- (BOOL)finishIfUploadHeldBack:(SeafConnection *)connection
+{
+    SeafResumableUploadStore *store = [SeafResumableUploadStore sharedStore];
+    SeafUploadFile *ufile = self.uploadFile;
+    if (!store || connection.accountIdentifier.length == 0) return NO;
+    NSString *contentKey = [SeafResumableUploadPolicy contentKeyForFileSize:ufile.filesize
+                                                                 lastModify:[SeafResumableUploadPolicy lastModifyStringForDate:ufile.lastModified]
+                                                                  chunkSize:SeafResumableChunkSize];
+    NSTimeInterval wait = 0;
+    switch ([store uploadDecisionForAccount:connection.accountIdentifier taskId:ufile.model.taskId contentKey:contentKey retryAfter:&wait]) {
+        case SeafResumableRebuildAllowed:
+            return NO;
+        case SeafResumableRebuildExhausted: {
+            Debug(@"%@: the server failed to commit this content too often, not uploading", ufile.name);
+            self.terminalFailure = YES;
+            NSError *error = [NSError errorWithDomain:SeafResumableErrorDomain code:SeafResumableErrorTerminal
+                                             userInfo:@{NSLocalizedDescriptionKey: @"Upload failed"}];
+            [self finishUpload:NO oid:nil error:error];
+            return YES;
+        }
+        case SeafResumableRebuildWait: {
+            Debug(@"%@: held back for %.0f seconds (cooldown or rebuild budget)", ufile.name, wait);
+            NSError *error = [NSError errorWithDomain:SeafResumableErrorDomain code:SeafResumableErrorRetryable
+                                             userInfo:@{NSLocalizedDescriptionKey: @"The upload was interrupted",
+                                                        SeafResumableRetryAfterKey: @(wait)}];
+            [self finishUpload:NO oid:nil error:error];
+            return YES;
+        }
+    }
+    return NO;
 }
 
 /// The existing upload: the whole file in one multipart POST.
@@ -228,6 +299,7 @@
         [strongSelf uploadByFile:connection url:url path:uploadpath update:strongSelf.uploadFile.overwrite];
     } failure:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
+        [connection resumable_noteResponse:response];
         [strongSelf finishUpload:NO oid:nil error:error];
     }];
 
@@ -292,11 +364,24 @@
     session.userCancelled = ^BOOL{
         return weakSelf.uploadFile.model.userCancelled;
     };
-    self.resumableSession = session;
+#if DEBUG
+    // A pause that lands between -doUpload:'s check and the hand-over below.
+    if ([SeafResumableFaults consume:@"cancel-before-session"]) {
+        NSLog(@"[ResumableUpload] fault cancel-before-session fired");
+        [self cancel];
+    }
+#endif
+    // A pause can cancel the operation on another thread at any point after
+    // -doUpload: looked; started anyway, the session would go on sending with
+    // nobody waiting for it (PR #564 review).
+    if (![self adoptResumableSession:session]) {
+        Debug(@"%@: cancelled before its resumable session started", ufile.name);
+        return;
+    }
     [session startWithCompletion:^(SeafResumableOutcome outcome, NSString *oid, NSString *serverDate, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        strongSelf.resumableSession = nil;
+        [strongSelf adoptResumableSession:nil];
         // A cancelled operation has already reported its outcome (-cancel).
         if (strongSelf.isCancelled || strongSelf.operationCompleted) return;
         switch (outcome) {
@@ -363,6 +448,18 @@
         [strongSelf.uploadFile uploadProgress:uploadProgress.fractionCompleted];
     } downloadProgress:nil completionHandler:^(NSURLResponse * _Nonnull response, id  _Nullable responseObject, NSError * _Nullable error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
+#if DEBUG
+        // Resumable hardening plan §5: the file server's plain-text "Out of quota." answer.
+        if ([SeafResumableFaults isOn:@"upload-443"]) {
+            NSHTTPURLResponse *quota = [[NSHTTPURLResponse alloc] initWithURL:request.URL statusCode:443 HTTPVersion:@"HTTP/1.1" headerFields:nil];
+            error = [NSError errorWithDomain:@"com.alamofire.error.serialization.response" code:-1011 userInfo:@{
+                @"com.alamofire.serialization.response.error.response": quota,
+                @"com.alamofire.serialization.response.error.data": [@"Out of quota.\n" dataUsingEncoding:NSUTF8StringEncoding]}];
+            NSLog(@"[ResumableUpload] fault upload-443 fired (single request)");
+        }
+#endif
+        // A 429 here holds back the account's resumable uploads as well, and the other way round (doUpload).
+        [connection resumable_noteResponse:response];
         if (error) {
             [strongSelf finishUpload:NO oid:nil error:error];
         } else {
@@ -397,10 +494,24 @@
             [self completeOperation];
             return;
         }
+        // Quota, size, permission, a folder that is gone: the same request would be
+        // refused again, after sending the whole file again. Resumable sessions
+        // say so themselves (terminalFailure); a single-request upload is told by its error.
+        if (!self.terminalFailure && [SeafResumableUploadPolicy isPermanentUploadError:error]) {
+            Debug(@"Upload refused for good, not retrying: %@", error.localizedDescription);
+            self.terminalFailure = YES;
+        }
         if (!self.terminalFailure && self.retryCount < self.maxRetryCount) {
             self.retryCount += 1;
-            Debug(@"Upload failed, retrying %ld/%ld in %.0f seconds", (long)self.retryCount, (long)self.maxRetryCount, UPLOAD_RETRY_DELAY);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(UPLOAD_RETRY_DELAY * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            // A resumable session that hit the account's cooldown or the rebuild
+            // budget says how long nothing is worth trying (hardening plan §3.4).
+            NSTimeInterval delay = UPLOAD_RETRY_DELAY;
+            NSNumber *retryAfter = error.userInfo[SeafResumableRetryAfterKey];
+            if ([retryAfter isKindOfClass:[NSNumber class]] && retryAfter.doubleValue > 0) {
+                delay = [SeafResumableUploadPolicy outerRetryDelayForRetryAfter:retryAfter.doubleValue];
+            }
+            Debug(@"Upload failed, retrying %ld/%ld in %.0f seconds", (long)self.retryCount, (long)self.maxRetryCount, delay);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (!self.isCancelled) {
                     [self beginUpload];
                 } else {
@@ -414,8 +525,20 @@
     }
 }
 
+/// Makes `session` the one -cancel stops; NO, and nothing kept, when the
+/// operation is cancelled already (-cancel has reported the outcome then).
+/// nil clears it and always succeeds.
+- (BOOL)adoptResumableSession:(SeafResumableUploadSession *)session
+{
+    @synchronized (_sessionLock) {
+        if (session && self.isCancelled) return NO;
+        _resumableSession = session;
+        return YES;
+    }
+}
+
 - (void)completeOperation {
-    self.resumableSession = nil;
+    [self adoptResumableSession:nil];
     [super completeOperation];
 }
 

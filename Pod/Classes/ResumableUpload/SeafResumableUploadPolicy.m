@@ -7,6 +7,7 @@
 #import <Security/Security.h>
 
 static NSString * const kAFResponseDataKey = @"com.alamofire.serialization.response.error.data";
+static NSString * const kAFResponseKey = @"com.alamofire.serialization.response.error.response";
 
 @implementation SeafResumableProbeResult
 + (instancetype)resultWithKind:(SeafResumableProbeKind)kind uploadedBytes:(long long)bytes
@@ -80,9 +81,21 @@ static NSString * const kAFResponseDataKey = @"com.alamofire.serialization.respo
     return [self stagingNameForTargetName:targetName randomHex:hex];
 }
 
+/// Only what -stagingNameForTargetName: makes (prefix, 16 lowercase hex digits,
+/// the kept extension), or the server's auto-renamed form of it ("… (2).mov").
+/// The prefix alone is a name anyone can give a file, and listings hide staging
+/// names (PR #564 review).
 + (BOOL)isStagingName:(NSString *)name
 {
-    return [name hasPrefix:SeafResumableStagingPrefix];
+    if (![name hasPrefix:SeafResumableStagingPrefix]) return NO;
+    static NSRegularExpression *pattern;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *prefix = [NSRegularExpression escapedPatternForString:SeafResumableStagingPrefix];
+        NSString *source = [NSString stringWithFormat:@"^%@[0-9a-f]{16}( \\([0-9]+\\))?(\\.[A-Za-z0-9]{1,16})?\\z", prefix];
+        pattern = [NSRegularExpression regularExpressionWithPattern:source options:0 error:nil];
+    });
+    return [pattern numberOfMatchesInString:name options:0 range:NSMakeRange(0, name.length)] == 1;
 }
 
 + (NSString *)normalizedName:(NSString *)name
@@ -136,12 +149,23 @@ static NSString * const kAFResponseDataKey = @"com.alamofire.serialization.respo
     if ([self isCancellationError:error]) {
         return [SeafResumableProbeResult resultWithKind:SeafResumableProbeCancelled uploadedBytes:0];
     }
-    // No HTTP answer at all, or a server-side failure: try again later.
-    if (status == 0 || status >= 500) {
-        return [SeafResumableProbeResult resultWithKind:SeafResumableProbeTransient uploadedBytes:0];
+    // No HTTP answer at all, a server-side failure or a timeout: try again later.
+    switch ([self statusClassForStatus:status]) {
+        case SeafResumableStatusTransient:
+            return [SeafResumableProbeResult resultWithKind:SeafResumableProbeTransient uploadedBytes:0];
+        case SeafResumableStatusThrottled:
+            return [SeafResumableProbeResult resultWithKind:SeafResumableProbeThrottled uploadedBytes:0];
+        case SeafResumableStatusUnauthorized:
+            return [SeafResumableProbeResult resultWithKind:SeafResumableProbeUnauthorized uploadedBytes:0];
+        case SeafResumableStatusOther:
+            break;
     }
     if (status == 404) {
-        return [SeafResumableProbeResult resultWithKind:SeafResumableProbeTerminal uploadedBytes:0];
+        // seahub answers a missing library or folder with {"error_msg": …}; a
+        // 404 without it comes from elsewhere: a route that is not there, a proxy.
+        id message = [body isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)body)[@"error_msg"] : nil;
+        SeafResumableProbeKind kind = [message isKindOfClass:[NSString class]] ? SeafResumableProbeTerminal : SeafResumableProbeUnsupported;
+        return [SeafResumableProbeResult resultWithKind:kind uploadedBytes:0];
     }
     if (status < 200 || status >= 300) {
         return [SeafResumableProbeResult resultWithKind:SeafResumableProbeInvalid uploadedBytes:0];
@@ -229,9 +253,28 @@ static NSString * const kAFResponseDataKey = @"com.alamofire.serialization.respo
     }
 }
 
++ (BOOL)isPermanentUploadError:(NSError *)error
+{
+    // The response sits on the AFNetworking error, one level down when the body was plain text.
+    NSError *e = error;
+    for (int depth = 0; e && depth < 2; depth++) {
+        id response = e.userInfo[kAFResponseKey];
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
+            NSString *body = [self bodyStringFromResponseObject:nil error:e];
+            return status == 507 || [self isTerminalStatus:status bodyString:body]
+                || (status == 520 && [self body:body contains:@"quota"]);
+        }
+        id underlying = e.userInfo[NSUnderlyingErrorKey];
+        e = [underlying isKindOfClass:[NSError class]] ? underlying : nil;
+    }
+    return NO;
+}
+
 /// `name` as committed for staging name `staging`: exact, or the server's auto-renamed `base (n).ext`.
 + (BOOL)isCommittedName:(NSString *)name forStagingName:(NSString *)staging
 {
+    if (![self isStagingName:staging] || name.length == 0) return NO;
     if ([name isEqualToString:staging]) return YES;
     return [self isName:name candidateForTarget:staging];
 }
@@ -273,14 +316,22 @@ static NSString * const kAFResponseDataKey = @"com.alamofire.serialization.respo
     if ([self isCancellationError:error]) {
         return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkCancelled status:status];
     }
-    // No HTTP answer, or a gateway/server failure: on the final segment the
-    // server may still be committing, so the outcome is unknown.
-    if (status == 0 || status >= 500) {
-        return [SeafResumableChunkResult resultWithOutcome:isLast ? SeafResumableChunkUncertain : SeafResumableChunkTransient
-                                                    status:status];
+    // No HTTP answer, a gateway/server failure, or a 408 (a proxy may answer it
+    // after forwarding the whole request): on the final segment the server may
+    // still be committing, so the outcome is unknown (hardening plan §3.4).
+    switch ([self statusClassForStatus:status]) {
+        case SeafResumableStatusTransient:
+            return [SeafResumableChunkResult resultWithOutcome:isLast ? SeafResumableChunkUncertain : SeafResumableChunkTransient
+                                                        status:status];
+        case SeafResumableStatusThrottled:
+            return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkThrottled status:status];
+        case SeafResumableStatusUnauthorized:
+            return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkUnauthorized status:status];
+        case SeafResumableStatusOther:
+            break;
     }
     if (status >= 400) {
-        // A 4xx is always sent before anything is committed (plan §6.3).
+        // Any other 4xx comes from the server before anything is committed (plan §6.3).
         if (status == 400 && [self body:bodyString contains:@"Upload offset is invalid"]) {
             return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkOffsetMismatch status:status];
         }
@@ -304,13 +355,22 @@ static NSString * const kAFResponseDataKey = @"com.alamofire.serialization.respo
             && [((NSDictionary *)body)[@"success"] boolValue]) {
             return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkAccepted status:status];
         }
-        // Anything else means the server took this segment as a whole file.
-        return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkHeaderIgnored status:status
-                                                      name:committed.committedName fileId:committed.committedId
-                                                      size:committed ? committed.committedSize : -1];
+        // A commit answer is proof the server took this segment as a whole file.
+        if (committed) {
+            return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkHeaderIgnored status:status
+                                                          name:committed.committedName fileId:committed.committedId
+                                                          size:committed.committedSize];
+        }
+        // Cut off or unreadable: not proof of anything (hardening plan §3.9).
+        return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkUncertainMiddle status:status];
     }
 
     if (!committed) {
+        return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkUncertain status:status];
+    }
+    // Whose file it is first, then its size: a commit under another name is
+    // confirmed, never taken for this attempt's (hardening plan §3.9).
+    if (![self isFileId:committed.committedId] || ![self isCommittedName:committed.committedName forStagingName:stagingName]) {
         return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkUncertain status:status];
     }
     if (committed.committedSize != fileSize) {
@@ -318,10 +378,154 @@ static NSString * const kAFResponseDataKey = @"com.alamofire.serialization.respo
                                                       name:committed.committedName fileId:committed.committedId
                                                       size:committed.committedSize];
     }
-    if (![self isFileId:committed.committedId] || ![self isCommittedName:committed.committedName forStagingName:stagingName]) {
-        return [SeafResumableChunkResult resultWithOutcome:SeafResumableChunkUncertain status:status];
-    }
     return committed;
+}
+
+#pragma mark - Final segment confirmation
+
+#pragma mark - Status classes, cooldown and budgets (hardening plan §3.1–§3.4)
+
++ (SeafResumableStatusClass)statusClassForStatus:(NSInteger)status
+{
+    if (status == 0 || status >= 500 || status == 408) return SeafResumableStatusTransient;
+    if (status == 429) return SeafResumableStatusThrottled;
+    if (status == 401) return SeafResumableStatusUnauthorized;
+    return SeafResumableStatusOther;
+}
+
++ (NSTimeInterval)throttleDelayForRetryAfter:(NSString *)value streak:(NSInteger)streak now:(NSDate *)now
+{
+    NSString *trimmed = [value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSTimeInterval seconds = -1;
+    if (trimmed.length > 0) {
+        NSScanner *scanner = [NSScanner scannerWithString:trimmed];
+        long long number = 0;
+        if ([scanner scanLongLong:&number] && scanner.isAtEnd) {
+            seconds = (NSTimeInterval)number;
+        } else {
+            static NSDateFormatter *formatter;
+            static dispatch_once_t onceToken;
+            dispatch_once(&onceToken, ^{
+                formatter = [[NSDateFormatter alloc] init];
+                formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+                formatter.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"GMT"];
+                formatter.dateFormat = @"EEE, dd MMM yyyy HH:mm:ss zzz";
+            });
+            NSDate *date = nil;
+            @synchronized (formatter) { date = [formatter dateFromString:trimmed]; }
+            if (date) seconds = [date timeIntervalSinceDate:now ?: [NSDate date]];
+        }
+    }
+    if (seconds >= 0) return MIN(MAX(seconds, 5), 3600);
+    NSInteger n = MAX(streak, 1);
+    return n > 5 ? 600 : MIN(30.0 * (double)(1 << (n - 1)), 600);
+}
+
++ (NSTimeInterval)outerRetryDelayForRetryAfter:(NSTimeInterval)retryAfter
+{
+    return MIN(MAX(retryAfter, 5), 120);
+}
+
++ (NSString *)contentKeyForFileSize:(long long)fileSize lastModify:(NSString *)lastModify chunkSize:(long long)chunkSize
+{
+    return [NSString stringWithFormat:@"%lld|%@|%lld", fileSize, lastModify ?: @"", chunkSize];
+}
+
++ (NSTimeInterval)rebuildDelayAfterFailures:(NSInteger)failures
+{
+    if (failures <= 0) return 0;
+    if (failures == 1) return 10 * 60;
+    if (failures == 2) return 60 * 60;
+    return 24 * 3600;
+}
+
++ (SeafResumableRebuildDecision)rebuildDecisionWithFailures:(NSInteger)failures
+                                              nextAllowedAt:(NSTimeInterval)nextAllowedAt
+                                                        now:(NSTimeInterval)now
+                                                 retryAfter:(NSTimeInterval *)retryAfter
+{
+    if (failures >= [self maxRebuildFailures]) return SeafResumableRebuildExhausted;
+    if (failures > 0 && now < nextAllowedAt) {
+        if (retryAfter) *retryAfter = nextAllowedAt - now;
+        return SeafResumableRebuildWait;
+    }
+    return SeafResumableRebuildAllowed;
+}
+
++ (NSInteger)maxRebuildFailures { return 3; }
+
++ (NSTimeInterval)finalPollIntervalAfter:(NSInteger)polls
+{
+    if (polls <= 0) return 10;
+    if (polls == 1) return 20;
+    if (polls == 2) return 40;
+    return 60;
+}
+
+#pragma mark - Recovery checks
+
++ (BOOL)digestCoverageForRecord:(SeafResumableUploadRecord *)r hashCount:(NSInteger *)hashCount inflight:(BOOL *)inflight
+{
+    long long chunk = r.chunkSize;
+    if (chunk <= 0 || r.fileSize <= 0) return NO;
+    long long confirmedSegments = (r.confirmedOffset + chunk - 1) / chunk;
+    long long count = (long long)r.chunkHashes.count;
+    BOOL withInflight = NO;
+    long long required;
+    switch (r.state) {
+        case SeafResumableStateUploading:
+            required = confirmedSegments;
+            break;
+        case SeafResumableStateFinalPending:
+            // The final segment's hash is still in inflightHash, not in chunkHashes.
+            required = confirmedSegments;
+            withInflight = YES;
+            if (r.inflightHash.length == 0 || r.inflightEnd != r.fileSize || r.inflightEnd <= r.confirmedOffset) return NO;
+            break;
+        default:
+            required = [self segmentCountForFileSize:r.fileSize chunkSize:chunk];
+            break;
+    }
+    if (count != required) return NO;
+    if (hashCount) *hashCount = (NSInteger)required;
+    if (inflight) *inflight = withInflight;
+    return YES;
+}
+
++ (SeafResumableReceiptUse)receiptUseForMatch:(SeafResumableContentMatch)match hasContent:(BOOL)hasContent
+{
+    // A re-import without content is matched by name and oid, as before.
+    if (!hasContent) return SeafResumableReceiptAdopt;
+    switch (match) {
+        case SeafResumableContentSame: return SeafResumableReceiptAdopt;
+        case SeafResumableContentDifferent: return SeafResumableReceiptUploadNew;
+        case SeafResumableContentUnknown: return SeafResumableReceiptRetryLater;
+    }
+    return SeafResumableReceiptRetryLater;
+}
+
+#pragma mark - Range reads
+
++ (BOOL)isRangeResponseWithStatus:(NSInteger)status
+                     contentRange:(NSString *)contentRange
+                   expectedLength:(long long)expectedLength
+                           offset:(long long)offset
+                           length:(NSUInteger)length
+{
+    if (status != 206) return NO;
+    if (expectedLength > (long long)length) return NO;
+    // "bytes first-last/total" (total may be "*").
+    NSString *value = [contentRange stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if (![value.lowercaseString hasPrefix:@"bytes "]) return NO;
+    NSString *spec = [value substringFromIndex:6];
+    NSRange slash = [spec rangeOfString:@"/"];
+    if (slash.location == NSNotFound) return NO;
+    NSArray<NSString *> *bounds = [[spec substringToIndex:slash.location] componentsSeparatedByString:@"-"];
+    if (bounds.count != 2) return NO;
+    long long first = 0, last = 0;
+    NSScanner *a = [NSScanner scannerWithString:bounds[0]], *b = [NSScanner scannerWithString:bounds[1]];
+    if (![a scanLongLong:&first] || !a.isAtEnd || ![b scanLongLong:&last] || !b.isAtEnd) return NO;
+    return first == offset && last == offset + (long long)length - 1;
 }
 
 #pragma mark - Final segment confirmation

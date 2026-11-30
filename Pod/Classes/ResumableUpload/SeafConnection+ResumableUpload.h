@@ -16,6 +16,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Server >= 7.0, the master switch on, and the account not marked as unsupported/downgraded.
 @property (nonatomic, readonly) BOOL isResumableUploadSupported;
 
+/// Every answer to an upload request of this account passes here, single-request
+/// uploads included: a 429 starts or extends the account's cooldown, a success
+/// ends a run of 429s (hardening plan §3.4).
+- (void)resumable_noteResponse:(nullable NSURLResponse *)response;
+
 - (nullable NSURLSessionDataTask *)resumable_uploadedBytesInRepo:(NSString *)repoId
                                                        parentDir:(NSString *)parentDir
                                                         fileName:(NSString *)fileName
@@ -50,6 +55,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)resumable_deleteFileInRepo:(NSString *)repoId
                               path:(NSString *)path
                         completion:(void (^)(NSInteger status, NSError * _Nullable error))completion;
+
+#if DEBUG
+/// Fault `pre-rename-collide` (hardening plan §5): an empty file where the rename is about to go.
+- (void)resumable_debugCreateEmptyFileInRepo:(NSString *)repoId
+                                        path:(NSString *)path
+                                  completion:(void (^)(NSInteger status))completion;
+#endif
 
 /// Reusable download link (plan §6.4 reads several ranges through it).
 - (nullable NSURLSessionDataTask *)resumable_downloadURLInRepo:(NSString *)repoId

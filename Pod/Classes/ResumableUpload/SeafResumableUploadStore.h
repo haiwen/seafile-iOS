@@ -19,6 +19,8 @@ typedef NS_ENUM(NSInteger, SeafResumableClaim) {
     /// The record no longer exists or is no longer active.
     SeafResumableClaimGone,
     SeafResumableClaimFailed,
+    /// The task's content may not start a new attempt yet, or any more (rebuild budget).
+    SeafResumableClaimBudgetBlocked,
 };
 
 @interface SeafResumableUploadStore : NSObject
@@ -55,16 +57,45 @@ typedef NS_ENUM(NSInteger, SeafResumableClaim) {
 /// returned through `replaced` so the caller can clean its staging file).
 - (SeafResumableClaim)insertAttempt:(SeafResumableUploadRecord *)record
                            replaced:(NSArray<SeafResumableUploadRecord *> * _Nullable * _Nullable)replaced;
+/// Same, and in the same transaction the task's rebuild budget for `budgetKey`
+/// must allow a new attempt; otherwise nothing is written and the result is
+/// SeafResumableClaimBudgetBlocked (another process may have counted a failure
+/// since the caller looked).
+- (SeafResumableClaim)insertAttempt:(SeafResumableUploadRecord *)record
+                          budgetKey:(nullable NSString *)budgetKey
+                           replaced:(NSArray<SeafResumableUploadRecord *> * _Nullable * _Nullable)replaced;
 
 /// Takes over an existing active attempt for `runToken` (same token, released, or stale).
 - (SeafResumableClaim)claimAttempt:(NSString *)attemptId runToken:(NSString *)runToken;
 
+/// The same, also giving the attempt as the claim found it, in the claim's own
+/// transaction: the state to continue from on `granted` (carrying `runToken`),
+/// and on `gone` what it became, e.g. done (nil once deleted). A record read
+/// before the claim may already be behind (PR #564 review).
+- (SeafResumableClaim)claimAttempt:(NSString *)attemptId
+                          runToken:(NSString *)runToken
+                           current:(SeafResumableUploadRecord * _Nullable * _Nullable)current;
+
 /// Writes every mutable field, only while `record.runToken` still owns the attempt.
+/// YES only once the write is committed. On NO, `storeFailed` tells a store that
+/// could not write (YES) from an attempt owned by another execution now (NO);
+/// either way the caller must not go on as if the record were saved (PR #564 review).
 - (BOOL)saveRecord:(SeafResumableUploadRecord *)record;
+- (BOOL)saveRecord:(SeafResumableUploadRecord *)record storeFailed:(nullable BOOL *)storeFailed;
 - (BOOL)heartbeatAttempt:(NSString *)attemptId runToken:(NSString *)runToken;
+- (BOOL)heartbeatAttempt:(NSString *)attemptId runToken:(NSString *)runToken storeFailed:(nullable BOOL *)storeFailed;
 /// Gives up ownership without changing state, so the same task can resume at once.
 - (void)releaseAttempt:(NSString *)attemptId runToken:(NSString *)runToken;
-- (void)abandonAttempt:(NSString *)attemptId reason:(nullable NSString *)reason;
+/// Abandons the attempt, only while `runToken` still owns it; `storeFailed` as for -saveRecord:.
+/// An execution that lost the attempt leaves it to the one that has it now.
+- (BOOL)abandonAttempt:(NSString *)attemptId
+                reason:(nullable NSString *)reason
+              runToken:(NSString *)runToken
+           storeFailed:(nullable BOOL *)storeFailed;
+/// The sweeper's abandon: the attempt is read and judged again in the same
+/// transaction, and abandoned only if it still should be at `now` (nobody took
+/// it, moved it on or touched it since the sweeper looked).
+- (BOOL)abandonAttemptIfStillAbandonable:(NSString *)attemptId reason:(nullable NSString *)reason now:(NSTimeInterval)now;
 - (void)deleteAttempt:(NSString *)attemptId;
 
 /// The task layer has persisted the task's completion: drop its receipts.
@@ -96,6 +127,58 @@ typedef NS_ENUM(NSInteger, SeafResumableClaim) {
 - (void)disableForAccount:(NSString *)account forSeconds:(NSTimeInterval)seconds reason:(NSString *)reason;
 /// Records an offset regression and returns how many happened in the last 24 hours.
 - (NSInteger)noteOffsetRegressionForAccount:(NSString *)account;
+
+#pragma mark Rebuild budget (hardening plan §3.1)
+
+/// Confirmed failed commits of this task's content so far, and when the next new attempt may start.
+- (NSInteger)rebuildFailuresForTaskId:(NSString *)taskId contentKey:(NSString *)contentKey
+                        nextAllowedAt:(nullable NSTimeInterval *)nextAllowedAt;
+/// Counts one more failed commit; `delay` maps the new count to the wait before the next attempt.
+/// Returns the new count.
+- (NSInteger)noteRebuildFailureForTaskId:(NSString *)taskId contentKey:(NSString *)contentKey account:(NSString *)account
+                                   delay:(NSTimeInterval (^)(NSInteger failures))delay;
+/// The server confirmedly did not keep this attempt's upload. In one transaction,
+/// and only while `record.runToken` still owns the attempt: abandons it, leaves a
+/// tombstone for its staging name when `tombstoneUntil` > 0, and counts one
+/// failed commit of (task, `contentKey`). Returns the new count; 0 when the
+/// attempt was no longer this execution's (nothing changed, nothing counted, so
+/// a repeated call counts once); -1 when the store failed.
+- (NSInteger)abandonFailedCommit:(SeafResumableUploadRecord *)record
+                          reason:(NSString *)reason
+                  tombstoneUntil:(NSTimeInterval)tombstoneUntil
+                      contentKey:(NSString *)contentKey
+                           delay:(NSTimeInterval (^)(NSInteger failures))delay;
+/// The task's content was published: forget its failures.
+- (void)clearRebuildBudgetForTaskId:(NSString *)taskId;
+/// Rows not updated for `age` seconds (sweeper).
+- (void)pruneRebuildBudgetOlderThan:(NSTimeInterval)age;
+
+#pragma mark Account cooldown (hardening plan §3.4)
+
+/// End of the account's cooldown after a 429 (0 when none), and how many 429s came in a row.
+- (NSTimeInterval)throttledUntilForAccount:(NSString *)account streak:(nullable NSInteger *)streak;
+/// Records a 429. `delay` maps the new streak to the cooldown length; the stored end
+/// only ever moves later. Returns the end of the cooldown.
+- (NSTimeInterval)noteThrottledForAccount:(NSString *)account
+                                    delay:(NSTimeInterval (^)(NSInteger streak))delay;
+/// A request of the account succeeded.
+- (void)clearThrottleStreakForAccount:(NSString *)account;
+
+#pragma mark Upload gate
+
+/// Whether an upload of this task's content may go out now, whichever way it is
+/// sent (segmented or single request): the account's cooldown and the task's
+/// rebuild budget. `retryAfter` is set for SeafResumableRebuildWait.
+- (SeafResumableRebuildDecision)uploadDecisionForAccount:(NSString *)account
+                                                  taskId:(nullable NSString *)taskId
+                                              contentKey:(nullable NSString *)contentKey
+                                              retryAfter:(nullable NSTimeInterval *)retryAfter;
+
+#pragma mark Testing
+
+/// Logic tests only: while YES, every COMMIT of this connection is turned into a
+/// rollback by SQLite (a commit hook), as a full disk or an I/O error would.
+- (void)setCommitsFailForTesting:(BOOL)fail;
 
 @end
 
