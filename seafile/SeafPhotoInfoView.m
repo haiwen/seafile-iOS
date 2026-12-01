@@ -511,7 +511,7 @@ static const NSInteger kProfileLoadingTag = 997;
             for (NSDictionary *v in values) {
                 NSString *t = v[@"text"] ?: @"";
                 isEmpty = [v[@"isEmpty"] boolValue] || [t isEqualToString:@"empty"];
-                if (isEmpty) t = NSLocalizedString(@"Empty", nil);
+                if (isEmpty) t = NSLocalizedString(@"empty", nil);
                 if (combined.length > 0) [combined appendString:@"\n"];
                 [combined appendString:t];
             }
@@ -550,7 +550,7 @@ static const NSInteger kProfileLoadingTag = 997;
                 UILabel *emptyLabel = [[UILabel alloc] init];
                 emptyLabel.font = valueFont;
                 emptyLabel.textColor = emptyColor;
-                emptyLabel.text = NSLocalizedString(@"Empty", nil);
+                emptyLabel.text = NSLocalizedString(@"empty", nil);
                 emptyLabel.textAlignment = NSTextAlignmentRight;
                 [emptyLabel sizeToFit];
                 emptyLabel.frame = CGRectMake(rightX, currentY, rightWidth, emptyLabel.frame.size.height);

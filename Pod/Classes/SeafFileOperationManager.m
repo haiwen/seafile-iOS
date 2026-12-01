@@ -35,7 +35,7 @@
         if (completion) {
             NSError *err = [NSError errorWithDomain:@"SeafFileOperation"
                                                code:-1
-                                           userInfo:@{NSLocalizedDescriptionKey:@"File name must not be empty"}];
+                                           userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"File name must not be empty", @"Seafile")}];
             completion(NO, err);
         }
         return;
@@ -75,7 +75,7 @@
         if (completion) {
             NSError *err = [NSError errorWithDomain:@"SeafFileOperation"
                                                code:-2
-                                           userInfo:@{NSLocalizedDescriptionKey:@"Folder name must not be empty"}];
+                                           userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"Folder name must not be empty", @"Seafile")}];
             completion(NO, err);
         }
         return;
@@ -119,7 +119,7 @@
         if (completion) {
             NSError *err = [NSError errorWithDomain:@"SeafFileOperation"
                                                code:-3
-                                           userInfo:@{NSLocalizedDescriptionKey:@"No entries to delete"}];
+                                           userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"No entries to delete", @"Seafile")}];
             completion(NO, err);
         }
         return;
@@ -174,7 +174,7 @@
         if (completion) {
             NSError *err = [NSError errorWithDomain:@"SeafFileOperation"
                                              code:-4
-                                         userInfo:@{NSLocalizedDescriptionKey:@"Invalid rename parameters"}];
+                                         userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"Invalid rename parameters", @"Seafile")}];
             completion(NO, nil, err, nil);
         }
         return;
@@ -221,7 +221,7 @@
             } else {
                 NSError *err = [NSError errorWithDomain:@"SeafFileOperation"
                                                  code:-5
-                                             userInfo:@{NSLocalizedDescriptionKey:@"Renamed file not found"}];
+                                             userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"Renamed file not found", @"Seafile")}];
                 completion(NO, nil, err, response);
             }
         }
@@ -242,7 +242,7 @@
         if (completion) {
             NSError *err = [NSError errorWithDomain:@"SeafFileOperation"
                                              code:-4
-                                         userInfo:@{NSLocalizedDescriptionKey:@"Invalid rename parameters"}];
+                                         userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"Invalid rename parameters", @"Seafile")}];
             completion(NO, nil, err);
         }
         return;
@@ -284,7 +284,7 @@
         if (completion) {
             NSError *err = [NSError errorWithDomain:@"SeafFileOperation"
                                                code:-5
-                                           userInfo:@{NSLocalizedDescriptionKey:@"Invalid copy parameters"}];
+                                           userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"Invalid copy parameters", @"Seafile")}];
             completion(NO, err);
         }
         return;
@@ -344,7 +344,7 @@
         if (completion) {
             NSError *err = [NSError errorWithDomain:@"SeafFileOperation"
                                                code:-6
-                                           userInfo:@{NSLocalizedDescriptionKey:@"Invalid move parameters"}];
+                                           userInfo:@{NSLocalizedDescriptionKey:NSLocalizedString(@"Invalid move parameters", @"Seafile")}];
             completion(NO, err, nil);
         }
         return;

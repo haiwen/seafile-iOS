@@ -22,6 +22,7 @@
 #import "Debug.h"
 #import "SeafDateFormatter.h"
 #import "SeafNavigationBarStyler.h"
+#import "Utils.h"
 
 typedef NS_ENUM(NSInteger, SeafDestSegment) {
     SeafDestSegmentCurrent = 0,
@@ -835,7 +836,7 @@ typedef NS_ENUM(NSInteger, SeafDestSegment) {
         [[SeafFileOperationManager sharedManager] mkdir:name inDir:currentDir completion:^(BOOL success, NSError * _Nullable error) {
             if (!selfRef) return;
             if (!success) {
-                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to create folder", @"Seafile");
+                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to create folder", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:errMsg];
                 return;
             }

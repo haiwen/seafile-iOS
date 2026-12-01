@@ -156,6 +156,16 @@ typedef void (^CustomInputViewPresenterBlock)(NSString *title, NSString *placeho
 /// Generate a default error object.
 + (NSError *)defaultError;
 
+/// Whether AFNetworking rejected the server's response (an HTTP error status or an unexpected content type).
+/// The description of such an error is English text built by AFNetworking, e.g. "Request failed: forbidden (403)".
++ (BOOL)isHTTPResponseError:(NSError *)error;
+
+/// Text to show the user for a failed request.
+/// For an HTTP error status, returns the localized fallback followed by the status code, e.g. "Failed to rename file (403)";
+/// for any other response AFNetworking rejected, returns the fallback; otherwise returns the error's
+/// localizedDescription, or the fallback when there is no error or no description.
++ (NSString *)userFacingMessageForError:(NSError *)error fallback:(NSString *)fallback;
+
 /// Convert a file URL and identifier to an ALAsset URL.
 + (NSString *)convertToALAssetUrl:(NSString *)fileURL andIdentifier:(NSString *)identifier;
 

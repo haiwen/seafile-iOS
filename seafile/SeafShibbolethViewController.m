@@ -16,6 +16,7 @@
 #import "Debug.h"
 #import "SeafTheme.h"
 #import "SeafNavigationBarStyler.h"
+#import "Utils.h"
 
 @interface SeafShibbolethViewController ()<WKNavigationDelegate, NSURLConnectionDelegate,UINavigationControllerDelegate>
 
@@ -244,7 +245,7 @@
         dispatch_async(dispatch_get_main_queue(), ^{
             if (error) {
                 Warning("Error: %@", error);
-                [SVProgressHUD showErrorWithStatus:error.localizedDescription];
+                [SVProgressHUD showErrorWithStatus:[Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to login", @"Seafile")]];
             } else {
                 NSString *url = self.shibbolethUrl;
                 Debug("Send request: %@", url);

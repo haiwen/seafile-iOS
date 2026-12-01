@@ -1306,7 +1306,7 @@ static dispatch_semaphore_t SeafSdocImageProcessingLimiter(void)
             if (!agg) {
                 // Real network/API error
                 [SVProgressHUD dismiss];
-                NSString *msg = error.localizedDescription ?: NSLocalizedString(@"Failed to load file profile", nil);
+                NSString *msg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to load file profile", nil)];
                 [sself showToast:msg];
                 return;
             }
