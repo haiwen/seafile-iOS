@@ -32,6 +32,7 @@
 #import "SeafPhotoHeroAnimator.h"
 #import "SeafPhotoPagingView.h"
 #import "SeafPhotoPageContainer.h"
+#import "Utils.h"
 
 // Define an enum for toolbar button types
 typedef NS_ENUM(NSInteger, SeafPhotoToolbarButtonType) {
@@ -1659,7 +1660,7 @@ static inline CGFloat seaf_lerp(CGFloat a, CGFloat b, CGFloat t) { return a + (b
                         [self handleSuccessfulDeletionOfFile:file atOriginalIndex:deletedItemIndex];
                     } else {
                         // Handle deletion failure reported by masterVc
-                        NSString *errMsg = error.localizedDescription ?: [NSString stringWithFormat:NSLocalizedString(@"Failed to delete '%@'", @"Seafile"), file.name];
+                        NSString *errMsg = [Utils userFacingMessageForError:error fallback:[NSString stringWithFormat:NSLocalizedString(@"Failed to delete '%@'", @"Seafile"), file.name]];
                         [SVProgressHUD showErrorWithStatus:errMsg];
                     }
                 }];

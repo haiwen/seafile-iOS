@@ -189,7 +189,7 @@
     NSError *serErr = nil;
     NSData *bodyData = [NSJSONSerialization dataWithJSONObject:jsonBody options:0 error:&serErr];
     if (!bodyData) {
-        if (completion) completion(NO, serErr ?: [NSError errorWithDomain:@"SeafSdocService" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Failed to serialize JSON"}]);
+        if (completion) completion(NO, serErr ?: [NSError errorWithDomain:@"SeafSdocService" code:-1 userInfo:@{NSLocalizedDescriptionKey: NSLocalizedString(@"Failed to serialize JSON", @"Seafile")}]);
         return;
     }
 

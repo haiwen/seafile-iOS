@@ -14,6 +14,7 @@
 #import "SeafNavigationBarStyler.h"
 #import "SeafTheme.h"
 #import "SVProgressHUD.h"
+#import "Utils.h"
 #import <objc/runtime.h>
 
 static NSInteger const kContainerTagBase = 9000;
@@ -1712,7 +1713,7 @@ static NSString *normalizeType(NSString *rawType, NSString *key) {
                 [strongSelf dismissViewControllerAnimated:YES completion:nil];
             });
         } else {
-            NSString *msg = error.localizedDescription ?: NSLocalizedString(@"Save failed", @"");
+            NSString *msg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Save failed", @"")];
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Error", @"")
                                                                           message:msg
                                                                    preferredStyle:UIAlertControllerStyleAlert];

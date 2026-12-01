@@ -22,6 +22,7 @@
 #import "SeafAccountTaskQueue.h"
 #import "SeafTheme.h"
 #import "SeafNavigationBarStyler.h"
+#import "Utils.h"
 
 
 #define HTTP @"http://"
@@ -495,7 +496,13 @@
             [self alertWithTitle:NSLocalizedString(@"Wrong username or password", @"Seafile")];
     } else {
         NSString *msg = NSLocalizedString(@"Failed to login", @"Seafile");
-        [SVProgressHUD showErrorWithStatus:[msg stringByAppendingFormat:@": %@", error.localizedDescription]];
+        if ([Utils isHTTPResponseError:error]) {
+            // The server answered with an error status; AFNetworking's description of it is English only.
+            msg = [Utils userFacingMessageForError:error fallback:msg];
+        } else {
+            msg = [msg stringByAppendingFormat:@": %@", error.localizedDescription];
+        }
+        [SVProgressHUD showErrorWithStatus:msg];
     }
 }
 

@@ -19,6 +19,7 @@
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
 #import <SystemConfiguration/SystemConfiguration.h>
+#import <AFNetworking/AFURLResponseSerialization.h>
 #import <UniversalDetector/UniversalDetector.h>
 
 // Static variable to hold the presenter block
@@ -792,6 +793,26 @@ static CustomInputViewPresenterBlock _sharedCustomInputPresenter = nil;
                                };
     NSError *error = [NSError errorWithDomain:@"Seafile" code:-1 userInfo:userInfo];
     return error;
+}
+
++ (BOOL)isHTTPResponseError:(NSError *)error
+{
+    return [error.domain isEqualToString:AFURLResponseSerializationErrorDomain];
+}
+
++ (NSString *)userFacingMessageForError:(NSError *)error fallback:(NSString *)fallback
+{
+    if (!error) return fallback;
+    if ([self isHTTPResponseError:error]) {
+        // AFNetworking's description is English in every language, so show the caller's
+        // localized message instead, keeping the status code for support.
+        NSHTTPURLResponse *response = error.userInfo[AFNetworkingOperationFailingURLResponseErrorKey];
+        if ([response isKindOfClass:[NSHTTPURLResponse class]] && (response.statusCode < 200 || response.statusCode >= 300)) {
+            return [NSString stringWithFormat:NSLocalizedString(@"%1$@ (%2$ld)", @"Seafile"), fallback, (long)response.statusCode];
+        }
+        return fallback;
+    }
+    return error.localizedDescription.length > 0 ? error.localizedDescription : fallback;
 }
 
 + (NSString *)convertToALAssetUrl:(NSString *)fileURL andIdentifier:(NSString *)identifier {

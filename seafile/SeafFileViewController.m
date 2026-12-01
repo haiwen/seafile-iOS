@@ -1974,7 +1974,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                                 [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Delete success", @"Seafile")];
                                 [self.directory loadContent:YES];
                             } else {
-                                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+                                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
                                 [SVProgressHUD showErrorWithStatus:errMsg];
                             }
                         }];
@@ -2052,7 +2052,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 // Refresh directory
                 [self.directory loadContent:YES];
             } else {
-                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to create folder", @"Seafile");
+                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to create folder", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:errMsg];
                 // If you want to retry, you can pop up the input box again here
             }
@@ -2115,7 +2115,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Create file success", @"Seafile")];
                 [self.directory loadContent:YES];
             } else {
-                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to create file", @"Seafile");
+                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to create file", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:errMsg];
             }
         }];
@@ -2161,7 +2161,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                     [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Rename file success", @"Seafile")];
                     [self.directory loadContent:YES];
                 } else {
-                    NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to rename file", @"Seafile");
+                    NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to rename file", @"Seafile")];
                     [SVProgressHUD showErrorWithStatus:errMsg];
                 }
             }];
@@ -2176,7 +2176,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                     [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Rename file success", @"Seafile")];
                     [self.directory loadContent:YES];
                 } else {
-                    NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to rename file", @"Seafile");
+                    NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to rename file", @"Seafile")];
                     [SVProgressHUD showErrorWithStatus:errMsg];
                 }
             }];
@@ -2557,7 +2557,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
             // It's important that masterVc reloads its content to reflect the deletion.
             [self.directory loadContent:YES];
         } else {
-            NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+            NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
             [SVProgressHUD showErrorWithStatus:errMsg];
         }
         // Call the provided completion handler
@@ -2580,7 +2580,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 // It's important that masterVc reloads its content to reflect the deletion.
                 [self.directory loadContent:YES];
             } else {
-                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:errMsg];
             }
             // Call the provided completion handler
@@ -2604,7 +2604,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Delete success", @"Seafile")];
                 [self.directory loadContent:YES];
             } else {
-                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:errMsg];
             }
         }];
@@ -2771,8 +2771,8 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 
             if (!agg) {
                 // Real network/API error
-                NSString *msg = error.localizedDescription
-                                ?: NSLocalizedString(@"Failed to load file profile", @"Seafile");
+                NSString *msg = [Utils userFacingMessageForError:error
+                                fallback:NSLocalizedString(@"Failed to load file profile", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:msg];
                 return;
             }
@@ -3467,7 +3467,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                             self.directory.repoId, self.directory.path,
                             dstDir.repoId, dstDir.path,
                             entries, error);
-                    [SVProgressHUD showErrorWithStatus:error.localizedDescription];
+                    [SVProgressHUD showErrorWithStatus:[Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to move files", @"Seafile")]];
                 }
             }];
     }
@@ -4755,7 +4755,7 @@ typedef NS_ENUM(NSInteger, ToolButtonTag) {
                          [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Delete success", @"Seafile")];
                          [self.directory loadContent:YES];
                      } else {
-                         NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+                         NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
                          [SVProgressHUD showErrorWithStatus:errMsg];
                      }
                  }];
