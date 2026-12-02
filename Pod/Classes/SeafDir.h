@@ -10,6 +10,8 @@
 @class SeafUploadFile;
 @class SeafFile;
 
+typedef NSString * _Nullable (^SeafDirNameLookup)(NSString *name);
+
 /**
  * @class SeafDir
  * @discussion Represents a directory in the Seafile server, allowing navigation and management of its contents.
@@ -118,6 +120,9 @@
  * Returns the actual filename on server for case-insensitive match.
  */
 - (NSString * _Nullable)actualNameForCaseInsensitiveMatch:(NSString *)name;
+
+/// Builds a lookup against the current listing for callers matching a batch of names.
+- (SeafDirNameLookup)caseInsensitiveNameLookup;
 
 /**
  * Retrieves the array of subdirectories within this directory.

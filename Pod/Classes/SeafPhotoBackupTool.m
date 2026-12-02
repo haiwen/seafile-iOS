@@ -254,6 +254,7 @@
     NSDate *now = [NSDate date];
     NSUInteger waiting = 0;
     BOOL hasFreshPhoto = NO;
+    SeafDirNameLookup lookupName = nil;
     
     for (PHAsset *asset in result) {
         // Failed a moment ago: stays queued, and gets its turn when its wait is over.
@@ -272,7 +273,10 @@
             NSString *expectedFilename = filename;
             
             // Use actual server filename for case-insensitive overwrite on Linux
-            NSString *actualFilename = [dir actualNameForCaseInsensitiveMatch:filename];
+            if (!lookupName) {
+                lookupName = [dir caseInsensitiveNameLookup];
+            }
+            NSString *actualFilename = lookupName(filename);
             if (actualFilename) {
                 filename = actualFilename;
             }

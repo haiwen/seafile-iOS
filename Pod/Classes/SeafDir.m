@@ -693,6 +693,35 @@ static BOOL SeafFPResponseHasListing(id JSON)
     return nil;
 }
 
+- (SeafDirNameLookup)caseInsensitiveNameLookup
+{
+    NSArray *items = _items;
+    NSMutableArray<NSString *> *keys = [NSMutableArray arrayWithCapacity:items.count];
+    NSMutableDictionary<NSString *, NSString *> *originalNames = [NSMutableDictionary dictionaryWithCapacity:items.count];
+    for (SeafBase *entry in items) {
+        NSString *originalName = entry.name;
+        NSString *key = originalName.precomposedStringWithCanonicalMapping;
+        if (key && !originalNames[key]) {
+            [keys addObject:key];
+            originalNames[key] = originalName;
+        }
+    }
+
+    NSComparator compareNames = ^NSComparisonResult(NSString *left, NSString *right) {
+        return [left caseInsensitiveCompare:right];
+    };
+    // Keep the first entry in directory order when multiple names compare equal.
+    NSArray<NSString *> *sortedKeys = [keys sortedArrayWithOptions:NSSortStable usingComparator:compareNames];
+    return ^NSString *(NSString *name) {
+        NSString *key = name.precomposedStringWithCanonicalMapping;
+        NSUInteger index = [sortedKeys indexOfObject:key
+                                        inSortedRange:NSMakeRange(0, sortedKeys.count)
+                                              options:NSBinarySearchingFirstEqual
+                                      usingComparator:compareNames];
+        return index == NSNotFound ? nil : originalNames[sortedKeys[index]];
+    };
+}
+
 - (void)loadContent:(BOOL)force;
 {
     if (force) {
