@@ -31,8 +31,7 @@
         // Detect Live Photo and extract resources
         [self detectLivePhotoFromAsset:asset];
         
-        // Get the name (must be after Live Photo detection for proper handling)
-        _name = [self assetName:asset];
+        _name = [SeafPhotoAsset nameForAsset:asset];
     }
     return self;
 }
@@ -77,12 +76,10 @@
     }
 }
 
-- (NSString *)assetName:(PHAsset *)asset {
-    NSString *name;
-    if ([asset valueForKey:@"filename"]) {
-        // Private KVC key; same value as the resource filename on supported OS versions.
-        name = [asset valueForKey:@"filename"];
-    } else {
++ (NSString *)nameForAsset:(PHAsset *)asset {
+    // Private KVC key; same value as the resource filename on supported OS versions.
+    NSString *name = [asset valueForKey:@"filename"];
+    if (!name) {
         //it's very slow to get the resource filename
         NSArray *resources = [PHAssetResource assetResourcesForAsset:asset];
         PHAssetResource *resource = resources.firstObject;
@@ -109,7 +106,7 @@
     return name;
 }
 
-- (NSString *)nameFormat:(NSString *)name creationDate:(NSDate *)date {
++ (NSString *)nameFormat:(NSString *)name creationDate:(NSDate *)date {
     NSDateFormatter *dateFormatter = [[NSDateFormatter alloc] init];
     [dateFormatter setDateFormat:@"yyyyMMdd_HHmmss"];
     if (date == nil) {
