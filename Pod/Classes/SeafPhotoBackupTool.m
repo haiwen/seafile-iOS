@@ -437,6 +437,7 @@
     
     // One step with the generation check: a pause / resume cannot slip in between
     // and have this scan clear the next one's candidates and tasks.
+    NSSet<NSString *> *cachedPhotoIdentifiers = nil;
     @synchronized(self.scanStartLock) {
         @synchronized(self) {
             if (_scanGeneration != generation) {
@@ -452,6 +453,9 @@
 
         SeafAccountTaskQueue *accountQueue =[SeafDataTaskManager.sharedObject accountQueueForConnection:self.connection];
         [accountQueue cancelAutoSyncTasks];
+        if (!self.connection.isFirstTimeSync) {
+            cachedPhotoIdentifiers = [[SeafRealmManager shared] cachedPhotoIdentifiersForAccount:self.accountIdentifier];
+        }
     }
         
     PHFetchOptions *fetchOptions = [[PHFetchOptions alloc] init];
@@ -472,27 +476,28 @@
             *stop = YES;
             return;
         }
-        SeafPhotoAsset *photoAsset = [[SeafPhotoAsset alloc] initWithAsset:asset isCompress:NO];
-        if (photoAsset.name != nil) {
-            BOOL isUploaded = NO;
-            BOOL isUploading = [self IsPhotoUploading:photoAsset];
-            
-            // First time sync: check if photo already exists on server (by base name)
-            if (self.connection.isFirstTimeSync) {
-                BOOL existsOnServer = [self isPhotoExistsOnServer:photoAsset];
-                if (existsOnServer) {
-                    [self setPhotoUploadedIdentifier:asset.localIdentifier];
-                    isUploaded = YES;
-                }
-            } else {
-                isUploaded = [self IsPhotoUploaded:photoAsset];
-            }
-            
-            if (!isUploaded && !isUploading) {
-                if (![self addUploadPhoto:photoAsset.localIdentifier forGeneration:generation]) {
-                    *stop = YES;
-                }
-            }
+        NSString *identifier = asset.localIdentifier;
+        BOOL firstTimeSync = self.connection.isFirstTimeSync;
+        NSString *cacheKey = [self.accountIdentifier stringByAppendingString:identifier];
+        if (!firstTimeSync && [cachedPhotoIdentifiers containsObject:cacheKey]) {
+            return;
+        }
+
+        NSString *name = [SeafPhotoAsset nameForAsset:asset];
+        if (!name) {
+            return;
+        }
+        BOOL isUploading = [self isPhotoUploadingWithIdentifier:identifier];
+        if (firstTimeSync && [self isPhotoNameOnServer:name]) {
+            [self setPhotoUploadedIdentifier:identifier];
+            return;
+        }
+        // A photo missing from the snapshot may have finished uploading since it was read.
+        if (!firstTimeSync && [[SeafRealmManager shared] isPhotoExistInRealm:cacheKey forAccount:self.accountIdentifier]) {
+            return;
+        }
+        if (!isUploading && ![self addUploadPhoto:identifier forGeneration:generation]) {
+            *stop = YES;
         }
     }];
     
@@ -505,15 +510,11 @@
 
 /// Check if photo exists on server by comparing base name (without extension).
 /// This allows detecting previously backed up photos regardless of file format.
-- (BOOL)isPhotoExistsOnServer:(SeafPhotoAsset *)photoAsset {
-    if (!photoAsset.name || !self.syncDir) {
-        return NO;
-    }
-    
+- (BOOL)isPhotoNameOnServer:(NSString *)name {
     // Check by base name (without extension) for backward compatibility
     // This handles cases where the same photo was backed up with different extensions
     // (e.g., IMG_1234.jpg vs IMG_1234.heic)
-    NSString *baseName = [photoAsset.name stringByDeletingPathExtension];
+    NSString *baseName = [name stringByDeletingPathExtension];
     return [self.syncDir baseNameExist:baseName];
 }
 
@@ -540,15 +541,10 @@
     return [[SeafRealmManager shared] isPhotoExistInRealm:realmAssetId forAccount:self.accountIdentifier];
 }
 
-- (BOOL)IsPhotoUploading:(SeafPhotoAsset *)asset {
-    if (!asset) {
-        return false;
-    }
+- (BOOL)isPhotoUploadingWithIdentifier:(NSString *)identifier {
     @synchronized(self) {
-        if ([self.photosArray containsObject:asset.localIdentifier]) return true;
+        return [self.photosArray containsObject:identifier];
     }
-
-    return false;
 }
 
 - (void)clearUploadingVideos {
@@ -607,12 +603,14 @@
 
 - (void)resetUploadedPhotos
 {
-    @synchronized(self.scanStartLock) { @synchronized(self) {
-        _scanGeneration += 1;
-        _photosArray = [[NSMutableArray alloc] init];
-    } }
+    @synchronized(self.scanStartLock) {
+        @synchronized(self) {
+            _scanGeneration += 1;
+            _photosArray = [[NSMutableArray alloc] init];
+        }
+        [[SeafRealmManager shared] clearAllCachedPhotosInAccount:self.accountIdentifier];
+    }
     [self forgetPhotoFailures];
-    [[SeafRealmManager shared] clearAllCachedPhotosInAccount:self.accountIdentifier];
 }
 
 - (void)resetUploadingArray {
@@ -693,7 +691,7 @@
     SeafPhotoAsset *photoAsset = [[SeafPhotoAsset alloc] initWithAsset:asset isCompress:NO];
     if (photoAsset.name != nil) {
         // Check if not already uploaded or uploading
-        if (![self IsPhotoUploaded:photoAsset] && ![self IsPhotoUploading:photoAsset]) {
+        if (![self IsPhotoUploaded:photoAsset] && ![self isPhotoUploadingWithIdentifier:localIdentifier]) {
             [self addUploadPhoto:photoAsset.localIdentifier];
             [self uploadPhotoByIdentifier:photoAsset.localIdentifier];
         }

@@ -59,6 +59,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithAsset:(PHAsset*)asset isCompress:(BOOL)isCompress;
 
+/// Resolves the backup name without inspecting Live Photo or adjustment metadata.
++ (nullable NSString *)nameForAsset:(PHAsset *)asset;
+
 /**
  Get the final upload filename based on Live Photo and JPG format settings
  @param livePhotoEnabled Whether the "Upload Live Photo" setting is enabled
