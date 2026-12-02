@@ -35,6 +35,9 @@ NS_ASSUME_NONNULL_BEGIN
 // Check if a photo exists in the realm. added at 2024.7.30
 - (BOOL)isPhotoExistInRealm:(NSString *)identifier forAccount:(NSString *)account;
 
+/// Snapshot of the identifiers recognized by isPhotoExistInRealm:forAccount:.
+- (NSSet<NSString *> *)cachedPhotoIdentifiersForAccount:(NSString *)account;
+
 //Used for version update after 2.9.27,delete the status "false" photo.Only record uploaded photos.
 - (void)deletePhotoWithNotUploadedStatus;
 
