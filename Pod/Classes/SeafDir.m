@@ -695,11 +695,17 @@ static BOOL SeafFPResponseHasListing(id JSON)
 
 - (SeafDirNameLookup)caseInsensitiveNameLookup
 {
-    NSArray *items = _items;
-    NSMutableArray<NSString *> *keys = [NSMutableArray arrayWithCapacity:items.count];
-    NSMutableDictionary<NSString *, NSString *> *originalNames = [NSMutableDictionary dictionaryWithCapacity:items.count];
-    for (SeafBase *entry in items) {
-        NSString *originalName = entry.name;
+    NSMutableArray<NSString *> *names;
+    @synchronized(self) {
+        NSArray *items = _items;
+        names = [NSMutableArray arrayWithCapacity:items.count];
+        for (SeafBase *entry in items) {
+            if (entry.name) [names addObject:entry.name];
+        }
+    }
+    NSMutableArray<NSString *> *keys = [NSMutableArray arrayWithCapacity:names.count];
+    NSMutableDictionary<NSString *, NSString *> *originalNames = [NSMutableDictionary dictionaryWithCapacity:names.count];
+    for (NSString *originalName in names) {
         NSString *key = originalName.precomposedStringWithCanonicalMapping;
         if (key && !originalNames[key]) {
             [keys addObject:key];

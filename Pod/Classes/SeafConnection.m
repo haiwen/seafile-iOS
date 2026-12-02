@@ -520,7 +520,13 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 {
     if (self.photoBackupPaused == photoBackupPaused) return;
     [SeafStorage.sharedObject setObject:@(photoBackupPaused) forKey:[self photoBackupPausedKey]];
-    [self scheduleCheckAutoSync];
+    if (photoBackupPaused) {
+        [self.photoBackup invalidateUploadPreparation];
+    }
+    // Apply each transition even when a quick resume already changed the preference.
+    dispatch_async([SeafConnection autoSyncQueue], ^{
+        [self checkAutoSyncWithPausedState:photoBackupPaused];
+    });
 }
 
 // One serial queue for every account: a quick pause / resume pair finishes in
@@ -1692,9 +1698,13 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
 
 - (void)checkAutoSync
 {
+    [self checkAutoSyncWithPausedState:self.photoBackupPaused];
+}
+
+- (void)checkAutoSyncWithPausedState:(BOOL)paused
+{
     if (!self.authorized) return;
 
-    BOOL paused = self.photoBackupPaused;
     if (!paused && self.isAutoSync && ![Utils isPhotoLibraryAccessible:[Utils photoLibraryAuthorizationStatus]]) {
         self.autoSync = false;
         return;
