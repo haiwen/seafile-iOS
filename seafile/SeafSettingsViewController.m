@@ -60,6 +60,7 @@ enum CAMERA_CELL{
     CELL_CAMERA_BACKGROUND,
     CELL_CAMERA_HEIC,
     CELL_CAMERA_USEJPG,
+    CELL_CAMERA_FORMAT_HELP,
     CELL_CAMERA_DESTINATION,
     /// Programmatic row; visible only when photo access is Limited.
     CELL_CAMERA_MANAGE_PHOTOS,
@@ -728,6 +729,11 @@ enum {
     return indexPath.section == SECTION_DISPLAY && indexPath.row == 0;
 }
 
+- (BOOL)isCameraFormatHelpIndexPath:(NSIndexPath *)indexPath
+{
+    return indexPath.section == SECTION_CAMERA && indexPath.row == CELL_CAMERA_FORMAT_HELP;
+}
+
 - (BOOL)shouldShowManageSelectedPhotosRow
 {
     return [Utils photoLibraryAuthorizationStatus] == PHAuthorizationStatusLimited;
@@ -771,8 +777,12 @@ enum {
 
 - (NSIndexPath *)storyboardIndexPathForIndexPath:(NSIndexPath *)indexPath {
     NSInteger sbSection = [self storyboardSectionForSection:indexPath.section];
-    if (sbSection != indexPath.section) {
-        return [NSIndexPath indexPathForRow:indexPath.row inSection:sbSection];
+    NSInteger sbRow = indexPath.row;
+    if (indexPath.section == SECTION_CAMERA && sbRow > CELL_CAMERA_FORMAT_HELP) {
+        sbRow -= 1;
+    }
+    if (sbSection != indexPath.section || sbRow != indexPath.row) {
+        return [NSIndexPath indexPathForRow:sbRow inSection:sbSection];
     }
     return indexPath;
 }
@@ -791,9 +801,10 @@ enum {
     }
     NSInteger count = [super tableView:tableView numberOfRowsInSection:[self storyboardSectionForSection:section]];
     if (section == SECTION_CAMERA) {
-        NSAssert(count == CELL_CAMERA_MANAGE_PHOTOS,
-                 @"Camera storyboard has %ld rows, expected %ld; update CELL_CAMERA_MANAGE_PHOTOS",
-                 (long)count, (long)CELL_CAMERA_MANAGE_PHOTOS);
+        NSAssert(count == CELL_CAMERA_MANAGE_PHOTOS - 1,
+                 @"Camera storyboard has %ld rows, expected %ld",
+                 (long)count, (long)CELL_CAMERA_MANAGE_PHOTOS - 1);
+        count += 1; // Format help is a programmatic row between JPG and the destination.
         if ([self shouldShowManageSelectedPhotosRow]) {
             count += 1;
         }
@@ -809,6 +820,8 @@ enum {
     UITableViewCell *cell;
     if ([self isAppearanceIndexPath:indexPath]) {
         cell = [self appearanceCell];
+    } else if ([self isCameraFormatHelpIndexPath:indexPath]) {
+        cell = [self cameraFormatHelpCell];
     } else if ([self isManageSelectedPhotosIndexPath:indexPath]) {
         cell = [self manageSelectedPhotosCell];
     } else if ([self isBackupControlIndexPath:indexPath]) {
@@ -818,6 +831,10 @@ enum {
     }
     [self configureSettingsAccessoryForCell:cell atIndexPath:indexPath];
     [self configureFontsForCell:cell];
+    if ([self isCameraFormatHelpIndexPath:indexPath]) {
+        cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+    }
     return cell;
 }
 
@@ -946,7 +963,8 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
 
 - (NSInteger)tableView:(UITableView *)tableView indentationLevelForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if ([self isAppearanceIndexPath:indexPath] || [self isManageSelectedPhotosIndexPath:indexPath]
+    if ([self isAppearanceIndexPath:indexPath] || [self isCameraFormatHelpIndexPath:indexPath]
+        || [self isManageSelectedPhotosIndexPath:indexPath]
         || [self isBackupControlIndexPath:indexPath]) {
         return 1;
     }
@@ -966,6 +984,17 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
     [segmented addTarget:self action:@selector(appearanceSegmentedChanged:) forControlEvents:UIControlEventValueChanged];
     [segmented sizeToFit];
     cell.accessoryView = segmented;
+    return cell;
+}
+
+- (UITableViewCell *)cameraFormatHelpCell
+{
+    UITableViewCell *cell = [[SeafSettingsCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.textLabel.text = NSLocalizedStringWithDefaultValue(
+        @"CameraUploadFormatHelp", nil, NSBundle.mainBundle,
+        @"With JPG enabled, HEIC and HEIF still photos are uploaded as JPG. With Live Photo upload enabled, Live Photos retain their video in HEIC.",
+        @"Explanation below the camera upload format switches");
+    cell.textLabel.textColor = [SeafTheme secondaryText];
     return cell;
 }
 
@@ -1228,7 +1257,8 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
     [cell insertSubview:cardBackgroundView belowSubview:cell.contentView];
 
     // Add separator line for all cells except the last one in each section
-    if (!isLastCell) {
+    BOOL followedByFormatHelp = indexPath.section == SECTION_CAMERA && indexPath.row == CELL_CAMERA_USEJPG;
+    if (!isLastCell && !followedByFormatHelp) {
         UIView *separatorView = [[UIView alloc] init];
         separatorView.tag = 888;
         separatorView.backgroundColor = [SeafTheme separator];
@@ -1240,6 +1270,11 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
 
     // Manage Separators - hide default separators
     cell.separatorInset = UIEdgeInsetsMake(0, 0, 0, cell.bounds.size.width);
+}
+
+- (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    return [self isCameraFormatHelpIndexPath:indexPath] ? nil : indexPath;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
