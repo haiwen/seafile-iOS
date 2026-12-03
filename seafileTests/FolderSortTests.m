@@ -162,4 +162,36 @@ static NSString *const FolderSortKey = @"SORT_KEY_FILE";
     XCTAssertEqualObjects([self sortedNames:items], (@[@"Alpha", @"Zeta", @"m.txt", @"z.txt"]));
 }
 
+// Clears the name after init, since the fixture paths are built from it.
+- (id)withoutName:(id)item {
+    [item setValue:nil forKey:@"name"];
+    return item;
+}
+
+- (void)testNameSortToleratesNilName {
+    // A nil name used to throw from the natural compare, uncaught in checkSorted:.
+    [self.directory reSortItemsByName];
+    NSArray *items = @[[self fileNamed:@"b.txt" mtime:0],
+                       [self withoutName:[self dirNamed:@"x" mtime:0]],
+                       [self fileNamed:@"a.txt" mtime:0],
+                       [self dirNamed:@"Beta" mtime:0],
+                       [self withoutName:[self fileNamed:@"x" mtime:0]]];
+    NSArray *expected = @[NSNull.null, @"Beta", NSNull.null, @"a.txt", @"b.txt"];
+    XCTAssertEqualObjects([self sortedNames:items], expected);
+    XCTAssertEqualObjects([self sortedNames:[[items reverseObjectEnumerator] allObjects]], expected);
+}
+
+- (void)testMtimeSortToleratesNilNameWithEqualMtime {
+    // Equal times fall back to name, so a nil name reaches the natural compare here too.
+    [self.directory reSortItemsByMtime];
+    NSArray *items = @[[self fileNamed:@"b.txt" mtime:100],
+                       [self dirNamed:@"Zeta" mtime:100],
+                       [self withoutName:[self fileNamed:@"x" mtime:100]],
+                       [self fileNamed:@"a.txt" mtime:200],
+                       [self withoutName:[self dirNamed:@"x" mtime:100]]];
+    NSArray *expected = @[NSNull.null, @"Zeta", @"a.txt", NSNull.null, @"b.txt"];
+    XCTAssertEqualObjects([self sortedNames:items], expected);
+    XCTAssertEqualObjects([self sortedNames:[[items reverseObjectEnumerator] allObjects]], expected);
+}
+
 @end

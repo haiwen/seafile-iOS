@@ -99,6 +99,11 @@ static NSLocale *seafZhLocale(void) {
 /// Compare two strings using the same logic as the web frontend's compareTwoString().
 /// Sort order: non-Chinese before Chinese; numbers compared by numeric value; Chinese by pinyin.
 static NSComparisonResult seafNaturalCompare(NSString *a, NSString *b) {
+    // A nil name (e.g. an upload with no local path) would make the regex split throw,
+    // and checkSorted: calls this outside any @try. Treat it as empty so it sorts first.
+    a = a ?: @"";
+    b = b ?: @"";
+
     // Fast path: both are pure letters/numbers
     if (seafIsLetterOrNumber(a) && seafIsLetterOrNumber(b)) {
         return [a compare:b options:NSCaseInsensitiveSearch | NSNumericSearch
