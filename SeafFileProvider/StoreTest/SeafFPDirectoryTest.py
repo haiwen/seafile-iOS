@@ -15,6 +15,12 @@ header=r'''
 #define ENTITY_DIRECTORY @"dir"
 static id gJSON;
 @class SeafConnection, SeafRepo, SeafUploadFile;
+@interface SeafResumableUploadPolicy : NSObject
++ (BOOL)isStagingName:(NSString *)name;
+@end
+@implementation SeafResumableUploadPolicy
++ (BOOL)isStagingName:(NSString *)name { return [name rangeOfString:@"^\\.seafile-upload-[0-9a-f]{16}( \\([0-9]+\\))?(\\.[A-Za-z0-9]{1,16})?\\z" options:NSRegularExpressionSearch].location != NSNotFound; }
+@end
 @interface NSObject (NumberFallback)
 - (NSInteger)integerValue:(NSInteger)fallback;
 @end

@@ -220,10 +220,40 @@ static void TestClassification(void)
     CHECK([SeafFPErrors errorForSeafError:SeafError(413)].code == NSFileProviderErrorCannotSynchronize, @"413");
 }
 
+/// A resumable upload session's error (SeafResumableUploadDefines.h): no response, the status in "HTTPStatus".
+static NSError *ResumableError(NSInteger code, NSInteger status)
+{
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    if (status > 0) info[@"HTTPStatus"] = @(status);
+    return [NSError errorWithDomain:@"SeafResumableUpload" code:code userInfo:info];
+}
+
+static void TestResumableUploadErrors(void)
+{
+    // Terminal (code 1): the server refused this item for good.
+    CHECK([SeafFPErrors errorForSeafError:ResumableError(1, 443)].code == NSFileProviderErrorInsufficientQuota, @"resumable quota");
+    CHECK([SeafFPErrors errorForSeafError:ResumableError(1, 507)].code == NSFileProviderErrorInsufficientQuota, @"resumable 507");
+    CHECK([SeafFPErrors errorForSeafError:ResumableError(1, 404)].code == NSFileProviderErrorNoSuchItem, @"resumable folder gone");
+    for (NSNumber *status in @[@440, @442, @403, @400]) {
+        CHECK([SeafFPErrors errorForSeafError:ResumableError(1, status.integerValue)].code == NSFileProviderErrorCannotSynchronize,
+              @"resumable %@ is broken until the item changes", status);
+    }
+    // The rebuild budget ran out: retried later, but held back like a refusal of the item.
+    CHECK([SeafFPErrors errorForSeafError:ResumableError(1, 0)].code == NSFileProviderErrorServerUnreachable, @"budget exhausted");
+    for (NSNumber *status in @[@0, @403, @442, @443]) {
+        CHECK([SeafFPErrors seafErrorConcernsOneItem:ResumableError(1, status.integerValue)], @"terminal %@ concerns the item", status);
+    }
+    // Retryable (2) and cancelled (3): try again, not held against the item.
+    CHECK([SeafFPErrors errorForSeafError:ResumableError(2, 0)].code == NSFileProviderErrorServerUnreachable, @"retryable");
+    CHECK(![SeafFPErrors seafErrorConcernsOneItem:ResumableError(2, 0)], @"retryable is not held back");
+    CHECK(![SeafFPErrors seafErrorConcernsOneItem:ResumableError(3, 0)], @"cancelled is not held back");
+}
+
 int main(void)
 {
     @autoreleasepool {
         TestFirstFailureResolvesAtOnce();
+        TestResumableUploadErrors();
         TestRefusedItemIsNotRetriedEveryPass();
         TestHeldBackWhileWaiting();
         TestServerFailuresAreNotHeldBack();

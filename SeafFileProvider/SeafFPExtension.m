@@ -22,6 +22,9 @@
 #import "SeafFileOperationManager.h"
 #import "SeafUploadFile.h"
 #import "SeafStorage.h"
+#import "SeafResumableUploadStore.h"
+#import "SeafResumableUploadPolicy.h"
+#import "SeafChunkRequestBuilder.h"
 #import "Utils.h"
 #import "Debug.h"
 #import <UIKit/UIKit.h>
@@ -1207,6 +1210,38 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
 
 /// Copies the system-provided contents into the App Group temp directory,
 /// named like the target file, so the SDK can hard-link it for upload.
+/// Compares the content the system handed over with what an earlier delivery
+/// uploaded (hardening plan §3.7). Reads the whole file when its identity is
+/// new, which is every delivery; that only happens while a receipt exists.
+- (SeafResumableReceiptUse)receiptUseForContentAt:(NSURL *)url receipt:(SeafResumableUploadRecord *)receipt
+{
+    SeafResumableUploadRecord *expected = receipt;
+#if DEBUG
+    if ([SeafResumableFaults isOn:@"fp-receipt-differs"] && receipt.chunkHashes.count > 0) {
+        expected = [receipt copy];
+        NSMutableArray *hashes = [expected.chunkHashes mutableCopy];
+        hashes[0] = @"0000000000000000000000000000000000000000";
+        expected.chunkHashes = hashes;
+        expected.fileIdentity = nil;
+        NSLog(@"[ResumableUpload] fault fp-receipt-differs fired");
+    }
+#endif
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:nil];
+    SeafResumableContentMatch match = SeafResumableContentUnknown;
+    NSString *why = nil;
+    if (attrs) {
+        // The same last_modify an upload of this copy would send (SeafUploadFile takes the file's mtime).
+        NSString *lastModify = [SeafResumableUploadPolicy lastModifyStringForDate:attrs.fileModificationDate];
+        match = [SeafChunkRequestBuilder compareFileAtPath:url.path fileSize:(long long)attrs.fileSize lastModify:lastModify
+                                                  toRecord:expected reason:&why identity:NULL];
+    }
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    SeafResumableReceiptUse use = [SeafResumableUploadPolicy receiptUseForMatch:match hasContent:YES];
+    if (use != SeafResumableReceiptAdopt) Info("createItem: receipt %@ not adopted: %@", receipt.attemptId, why ?: @"unreadable");
+    return use;
+}
+
 - (NSURL *)stageUploadSource:(NSURL *)source name:(NSString *)name error:(NSError **)error
 {
     NSString *dir = [SeafStorage uniqueDirUnder:SeafStorage.sharedObject.tempDir];
@@ -1325,6 +1360,28 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
                 progress:(NSProgress *)progress
               completion:(void (^)(SeafFPRecord * _Nullable record, NSError * _Nullable error))completion
 {
+    [self uploadStagedFile:stagedURL repoId:repoId path:path parentUUID:parentUUID creationStartSeq:creationStartSeq
+                    taskId:nil progress:progress completion:completion];
+}
+
+/// Resumable-upload task id of a created item: stable across system re-deliveries
+/// of the same item, so an interrupted upload resumes and a lost answer is found again.
+- (NSString *)uploadTaskIdForTemplate:(NSFileProviderItem)itemTemplate
+{
+    NSString *identifier = itemTemplate.itemIdentifier;
+    if (identifier.length == 0) return nil;
+    return [NSString stringWithFormat:@"fp|%@|%@", self.domain.identifier ?: @"", identifier];
+}
+
+- (void)uploadStagedFile:(NSURL *)stagedURL
+                  repoId:(NSString *)repoId
+                    path:(NSString *)path
+              parentUUID:(NSString *)parentUUID
+        creationStartSeq:(nullable NSNumber *)creationStartSeq
+                  taskId:(nullable NSString *)taskId
+                progress:(NSProgress *)progress
+              completion:(void (^)(SeafFPRecord * _Nullable record, NSError * _Nullable error))completion
+{
     NSURL *stagedDir = stagedURL.URLByDeletingLastPathComponent;
     if (progress.isCancelled) {
         // Cancelled while the directory was being listed: already answered.
@@ -1366,7 +1423,13 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
         NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:stagedURL.path error:nil];
         long long size = attrs ? (long long)[attrs fileSize] : (long long)uploadFile.filesize;
         long long mtime = (long long)[[NSDate date] timeIntervalSince1970];
-        SeafFPRecord *record = creationStartSeq
+        BOOL recordFault = NO;
+#if DEBUG
+        // PR #564 review: published, but the store cannot record it.
+        recordFault = taskId.length > 0 && [SeafResumableFaults consume:@"fp-record-fail"];
+        if (recordFault) NSLog(@"[ResumableUpload] fault fp-record-fail fired");
+#endif
+        SeafFPRecord *record = recordFault ? nil : creationStartSeq
             ? [strongSelf.store recordCreatedFileInRepo:repoId path:path parentUUID:parentUUID oid:oid mtime:mtime size:size
                                        requestStartSeq:creationStartSeq.longLongValue serverTime:SeafFPServerTime(uploadFile.serverDateHeader)]
             : [strongSelf.store upsertRecordForRepo:repoId path:path isDir:NO parentUUID:parentUUID oid:oid mtime:mtime size:size];
@@ -1374,15 +1437,25 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
             // Uploaded, but the store could not record it (busy past its
             // retries): an error, not a nil item, so the system does not drop
             // its copy; the parent's next listing gives the file an identity.
+            // Noted, so a later success asks the system to deliver the item
+            // again; that delivery adopts the published file by its receipt
+            // instead of sending it a second time (PR #564 review).
             Warning("createItem %@: uploaded, store not updated", path);
-            completion(nil, [SeafFPErrors cannotSynchronize]);
+            NSError *unrecorded = [SeafFPErrors cannotSynchronize];
+            [strongSelf noteError:unrecorded aboutOneItem:YES];
+            completion(nil, unrecorded);
             return;
         }
         [strongSelf forgetSeafObjectsForRecord:record];
         [strongSelf noteSuccess];
         progress.completedUnitCount = progress.totalUnitCount;
+#if DEBUG
+        // Resumable hardening plan §5: published, receipt kept, the system never hears back.
+        if (taskId.length > 0 && [SeafResumableFaults consume:@"fp-exit-after-publish"]) exit(0);
+#endif
         completion(record, nil);
     }];
+    file.uploadTaskId = taskId;
     if (![file uploadFromFile:stagedURL]) {
         (void)claim();
         [[NSFileManager defaultManager] removeItemAtURL:stagedDir error:nil];
@@ -1470,6 +1543,7 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
     NSString *repoId = parentDir.repoId;
     NSString *parentUUID = parentRecord.uuid;
     long long creationStartSeq = [self.store currentSeq];
+    NSString *uploadTaskId = isFolder ? nil : [self uploadTaskIdForTemplate:itemTemplate];
     __weak typeof(self) weakSelf = self;
     [self loadDirectory:parentDir completion:^(BOOL loaded, BOOL fromCache, NSError *loadError) {
         typeof(self) strongSelf = weakSelf;
@@ -1477,6 +1551,69 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
             // Name collisions are resolved against the live listing only.
             finish(nil, loadError ?: [SeafFPErrors serverUnreachable]);
             return;
+        }
+        // Before choosing a name: an earlier delivery of this same item may have
+        // published the file already and lost its answer. Adopt that file instead
+        // of uploading a second copy under a free name (resumable plan §4.2).
+        SeafResumableUploadRecord *receipt = uploadTaskId ? [[SeafResumableUploadStore sharedStore] recordForTaskId:uploadTaskId] : nil;
+        BOOL receiptUsable = receipt.state == SeafResumableStateDone || receipt.state == SeafResumableStateRenamePending;
+        // The earlier delivery's file is this item only if this delivery's content is what it uploaded (hardening plan §3.7).
+        SeafResumableReceiptUse receiptUse = SeafResumableReceiptAdopt;
+        if (receiptUsable && url) {
+            receiptUse = [strongSelf receiptUseForContentAt:url receipt:receipt];
+        }
+        if (receiptUse == SeafResumableReceiptRetryLater) {
+            NSError *later = [SeafFPErrors serverUnreachable];
+            [strongSelf noteError:later aboutOneItem:YES];
+            finish(nil, later);
+            return;
+        }
+        // Different content: neither the receipt's file nor a same-name, same-size one is this item.
+        BOOL contentDiffers = receiptUse == SeafResumableReceiptUploadNew;
+        NSString *publishedName = nil;
+        if (contentDiffers) {
+            Info("createItem %@: content differs from what an earlier delivery published, uploading anew", requestedName);
+        } else if (receipt.state == SeafResumableStateDone && receipt.finalName.length > 0 && receipt.oid.length > 0) {
+            publishedName = receipt.finalName;
+        } else if (receipt.state == SeafResumableStateRenamePending && receipt.oid.length > 0
+                   && [receipt.repoId isEqualToString:repoId]
+                   && [receipt.parentDir isEqualToString:[SeafResumableUploadPolicy normalizedName:parentDir.path]]) {
+            // The rename was sent and its answer never arrived. If it took
+            // effect, the file is in this listing under the target name (or an
+            // auto-renamed form of it) and was not there before the rename; the
+            // name chosen below would treat it as someone else's file. The
+            // attempt's record is left alone: the sweeper closes it (plan §9).
+            NSMutableArray<NSDictionary *> *listing = [NSMutableArray array];
+            for (SeafBase *obj in parentDir.items) {
+                if ([obj isKindOfClass:[SeafFile class]] && obj.name.length > 0) {
+                    [listing addObject:@{@"name": obj.name, @"id": obj.oid ?: @""}];
+                }
+            }
+            NSString *found = nil;
+            if ([SeafResumableUploadPolicy resolveRenameWithStagingExists:NO listing:listing snapshot:receipt.renameSnapshot
+                                                               targetName:receipt.targetName oid:receipt.oid
+                                                            publishedName:&found] == SeafResumableRenamePublished) {
+                publishedName = found;
+            }
+        }
+        if (publishedName) {
+            for (SeafBase *obj in parentDir.items) {
+                if (![obj isKindOfClass:[SeafFile class]] || !SeafFPNamesEqual(obj.name, publishedName)
+                    || ![obj.oid isEqualToString:receipt.oid]) continue;
+                SeafFile *published = (SeafFile *)obj;
+                SeafFPRecord *record = [strongSelf.store upsertRecordForRepo:repoId path:published.path isDir:NO parentUUID:parentUUID
+                                                                         oid:published.oid mtime:published.mtime size:(long long)published.filesize];
+                if (!record) { finish(nil, [SeafFPErrors cannotSynchronize]); return; }
+                Info("createItem %@: adopting %@ published by an earlier delivery", requestedName, published.path);
+                SeafFPItem *item = [strongSelf itemForRecord:record];
+                [strongSelf applyTemplateDecoration:itemTemplate fields:fields toItem:item];
+                finish(item, nil);
+                // Handed to the system: no later delivery of this item needs the receipt.
+                if (receipt.state == SeafResumableStateDone) {
+                    [[SeafResumableUploadStore sharedStore] acknowledgeTaskId:uploadTaskId];
+                }
+                return;
+            }
         }
         NSString *name = requestedName;
         NSString *existingName = [parentDir actualNameForCaseInsensitiveMatch:name];
@@ -1495,9 +1632,10 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
                     // system's copy has no content, or the same size
                     // (design §7.6). Anything else is a version the server
                     // has not seen; it goes up under a free name below and
-                    // neither side is overwritten.
+                    // neither side is overwritten. A size match does not count
+                    // once this content was found to differ from the receipt.
                     long long localSize = url ? [strongSelf sizeOfFileAtURL:url] : -1;
-                    adopt = !url || (localSize >= 0 && localSize == (long long)((SeafFile *)existingObj).filesize);
+                    adopt = !url || (!contentDiffers && localSize >= 0 && localSize == (long long)((SeafFile *)existingObj).filesize);
                 }
             }
             if (adopt) {
@@ -1561,14 +1699,21 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
             finish(nil, [SeafFPErrors cannotSynchronize]);
             return;
         }
-        [strongSelf uploadStagedFile:staged repoId:repoId path:fullPath parentUUID:parentUUID creationStartSeq:@(uploadStart) progress:progress completion:^(SeafFPRecord *record, NSError *error) {
+        [strongSelf uploadStagedFile:staged repoId:repoId path:fullPath parentUUID:parentUUID creationStartSeq:@(uploadStart) taskId:uploadTaskId progress:progress completion:^(SeafFPRecord *record, NSError *error) {
             if (!record) {
+                // Published but not recorded here (or not published): the
+                // receipt stays, so the next delivery adopts the file instead
+                // of uploading a copy under a free name (PR #564 review).
                 finish(nil, error);
                 return;
             }
             SeafFPItem *item = [strongSelf itemForRecord:record];
             [strongSelf applyTemplateDecoration:itemTemplate fields:fields toItem:item];
             finish(item, nil);
+            // Recorded and handed to the system: the upload left the receipt to us.
+            if (uploadTaskId.length > 0) {
+                [[SeafResumableUploadStore sharedStore] acknowledgeTaskId:uploadTaskId];
+            }
         }];
     }];
     return progress;
