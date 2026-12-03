@@ -80,6 +80,9 @@
  */
 - (void)resetAll;
 
+/// Discards preparation started before a pause request.
+- (void)invalidateUploadPreparation;
+
 /**
  Returns the number of photos need to sync
  @return The number of photos in synchronization.
