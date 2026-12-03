@@ -156,7 +156,8 @@ typedef void (^CustomInputViewPresenterBlock)(NSString *title, NSString *placeho
 /// Generate a default error object.
 + (NSError *)defaultError;
 
-/// Whether AFNetworking rejected the server's response (an HTTP error status or an unexpected content type).
+/// Whether AFNetworking rejected the server's response (an HTTP error status or an unexpected content type),
+/// either as this error or as an error under its NSUnderlyingErrorKey (an error body that is not valid JSON).
 /// The description of such an error is English text built by AFNetworking, e.g. "Request failed: forbidden (403)".
 + (BOOL)isHTTPResponseError:(NSError *)error;
 

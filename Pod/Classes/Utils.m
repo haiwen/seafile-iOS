@@ -795,18 +795,31 @@ static CustomInputViewPresenterBlock _sharedCustomInputPresenter = nil;
     return error;
 }
 
+// AFJSONResponseSerializer reports an error body that is not valid JSON (e.g. a text/plain 403)
+// as the JSON parsing error, with AFNetworking's HTTP error under NSUnderlyingErrorKey.
+static NSError *SeafHTTPResponseError(NSError *error)
+{
+    while (error) {
+        if ([error.domain isEqualToString:AFURLResponseSerializationErrorDomain]) return error;
+        id underlying = error.userInfo[NSUnderlyingErrorKey];
+        error = [underlying isKindOfClass:[NSError class]] ? underlying : nil;
+    }
+    return nil;
+}
+
 + (BOOL)isHTTPResponseError:(NSError *)error
 {
-    return [error.domain isEqualToString:AFURLResponseSerializationErrorDomain];
+    return SeafHTTPResponseError(error) != nil;
 }
 
 + (NSString *)userFacingMessageForError:(NSError *)error fallback:(NSString *)fallback
 {
     if (!error) return fallback;
-    if ([self isHTTPResponseError:error]) {
+    NSError *httpError = SeafHTTPResponseError(error);
+    if (httpError) {
         // AFNetworking's description is English in every language, so show the caller's
         // localized message instead, keeping the status code for support.
-        NSHTTPURLResponse *response = error.userInfo[AFNetworkingOperationFailingURLResponseErrorKey];
+        NSHTTPURLResponse *response = httpError.userInfo[AFNetworkingOperationFailingURLResponseErrorKey];
         if ([response isKindOfClass:[NSHTTPURLResponse class]] && (response.statusCode < 200 || response.statusCode >= 300)) {
             return [NSString stringWithFormat:NSLocalizedString(@"%1$@ (%2$ld)", @"Seafile"), fallback, (long)response.statusCode];
         }
