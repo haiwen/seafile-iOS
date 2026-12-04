@@ -83,6 +83,12 @@
 /// Discards preparation started before a pause request.
 - (void)invalidateUploadPreparation;
 
+/// Generation used to reject automatic uploads prepared before a pause or settings change.
+- (NSUInteger)currentScanGeneration;
+
+/// Invalidate old uploads, apply the new settings, and restart the automatic scan.
+- (void)restartUploadPreparationAfterSettingsChange:(dispatch_block_t _Nonnull)change;
+
 /**
  Returns the number of photos need to sync
  @return The number of photos in synchronization.

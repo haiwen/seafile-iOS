@@ -109,6 +109,16 @@
     }
 }
 
+- (void)restartUploadPreparationAfterSettingsChange:(dispatch_block_t)change {
+    @synchronized(self.scanStartLock) {
+        [self invalidateUploadPreparation];
+        change();
+    }
+    if (self.inAutoSync && self.syncDir && !self.connection.photoBackupPaused) {
+        [self checkPhotos:YES];
+    }
+}
+
 - (dispatch_queue_t)photoPickupQueue {
     @synchronized(self) {
         if (!_photoPickupQueue) {
@@ -209,17 +219,15 @@
         Debug("Filter out %ld photos, cached : %ld photos", (long)_photosArray.count, num);
     }
     
-    if (_connection.firstTimeSync) {
-        _connection.firstTimeSync = false;
+    @synchronized(self.scanStartLock) {
+        if ([self currentScanGeneration] != generation) return;
+        if (force && _connection.firstTimeSync) {
+            _connection.firstTimeSync = false;
+        }
+        @synchronized(self) {
+            _inCheckPhotos = false;
+        }
     }
-    
-    Debug("GroupAll Total %ld photos need to upload: %@", (long)_photosArray.count, _connection.address);
-    
-    if ([self currentScanGeneration] != generation) {
-        Debug("backGroundCheckPhotos: superseded before picking, generation %lu", (unsigned long)generation);
-        return;
-    }
-    _inCheckPhotos = false;
     [self pickPhotosForUploadForGeneration:generation];
 }
 
@@ -274,21 +282,25 @@
     }
     
     NSArray *photos;
-    @synchronized(self) {
+    BOOL uploadLivePhotoEnabled;
+    BOOL useJpg;
+    @synchronized(self.scanStartLock) {
         // The folder was refreshed asynchronously; after a pause / resume in
         // between, the array belongs to a newer scan that picks for itself.
-        if (_scanGeneration != generation) {
+        if ([self currentScanGeneration] != generation) {
             Debug("doPickPhotosForUpload: superseded, generation %lu", (unsigned long)generation);
             return;
         }
-        photos = [self.photosArray copy];
+        @synchronized(self) {
+            photos = [self.photosArray copy];
+        }
+        uploadLivePhotoEnabled = self.connection.isUploadLivePhotoEnabled;
+        useJpg = self.connection.isUseJpgForStaticPhoto;
     }
 
     PHFetchResult *result = [PHAsset fetchAssetsWithLocalIdentifiers:photos options:nil];
     
     NSMutableArray *uploadFilesArray = [[NSMutableArray alloc] init];
-    BOOL uploadLivePhotoEnabled = self.connection.isUploadLivePhotoEnabled;
-    BOOL useJpg = self.connection.isUseJpgForStaticPhoto;
     NSDate *now = [NSDate date];
     NSUInteger waiting = 0;
     BOOL hasFreshPhoto = NO;
@@ -311,6 +323,7 @@
             }
             SeafPhotoAsset *photoAsset = [[SeafPhotoAsset alloc] initWithAsset:asset isCompress:NO];
             NSString *filename = [photoAsset uploadNameWithLivePhotoEnabled:uploadLivePhotoEnabled useJpgForStaticPhoto:useJpg];
+            if (!filename.length) continue;
             NSString *expectedFilename = filename;
             
             // Use actual server filename for case-insensitive overwrite on Linux
@@ -329,6 +342,9 @@
             file.model.uploadFileAutoSync = true;
             file.model.overwrite = true;
             file.model.expectedFilename = expectedFilename;
+            file.model.backupLivePhotoSetting = @(uploadLivePhotoEnabled);
+            file.model.backupJpgSetting = @(useJpg);
+            file.model.backupPreparationGeneration = @(generation);
             if (photoAsset.isLivePhoto && uploadLivePhotoEnabled) {
                 file.model.isLivePhoto = YES;
             }
@@ -391,10 +407,17 @@
         PHFetchResult *result = [PHAsset fetchAssetsWithLocalIdentifiers:@[localIdentifier] options:nil];
         PHAsset *asset = [result firstObject];
         if (asset) {
-            BOOL uploadLivePhotoEnabled = self.connection.isUploadLivePhotoEnabled;
-            BOOL useJpg = self.connection.isUseJpgForStaticPhoto;
+            BOOL uploadLivePhotoEnabled;
+            BOOL useJpg;
+            @synchronized(self.scanStartLock) {
+                if (![self canEnqueuePhotoUploadsForGeneration:generation directory:dir]) return;
+                if (asset.mediaType == PHAssetMediaTypeVideo && !self.connection.isVideoSync) return;
+                uploadLivePhotoEnabled = self.connection.isUploadLivePhotoEnabled;
+                useJpg = self.connection.isUseJpgForStaticPhoto;
+            }
             SeafPhotoAsset *photoAsset = [[SeafPhotoAsset alloc] initWithAsset:asset isCompress:NO];
             NSString *filename = [photoAsset uploadNameWithLivePhotoEnabled:uploadLivePhotoEnabled useJpgForStaticPhoto:useJpg];
+            if (!filename.length) return;
             NSString *expectedFilename = filename;
             
             // Use actual server filename for case-insensitive overwrite on Linux
@@ -410,6 +433,9 @@
             file.model.uploadFileAutoSync = true;
             file.model.overwrite = true;
             file.model.expectedFilename = expectedFilename;
+            file.model.backupLivePhotoSetting = @(uploadLivePhotoEnabled);
+            file.model.backupJpgSetting = @(useJpg);
+            file.model.backupPreparationGeneration = @(generation);
             if (photoAsset.isLivePhoto && uploadLivePhotoEnabled) {
                 file.model.isLivePhoto = YES;
             }
@@ -492,15 +518,13 @@
 - (BOOL)filterOutNeedUploadPhotosForGeneration:(NSUInteger)generation {
     PHFetchResult *result = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeSmartAlbum subtype:PHAssetCollectionSubtypeSmartAlbumUserLibrary options:nil];
     
-    NSPredicate *predicate = [self buildAutoSyncPredicte];
-    if (!predicate) {
-        return NO;
-    }
-    
     // One step with the generation check: a pause / resume cannot slip in between
     // and have this scan clear the next one's candidates and tasks.
+    NSPredicate *predicate;
     NSSet<NSString *> *cachedPhotoIdentifiers = nil;
     @synchronized(self.scanStartLock) {
+        predicate = [self buildAutoSyncPredicte];
+        if (!predicate) return NO;
         @synchronized(self) {
             if (_scanGeneration != generation) {
                 return NO;

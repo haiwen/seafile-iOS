@@ -17,6 +17,7 @@
 #import "NSData+Encryption.h"
 #import "SeafStorage.h"
 #import "SeafUploadFileModel.h"
+#import "SeafPhotoBackupTool.h"
 
 // Time interval (in seconds) after which encrypted repo password should be refreshed on server
 #define REPO_PASSWORD_REFRESH_INTERVAL 300
@@ -50,10 +51,7 @@
         [self completeOperation];
         return;
     }
-    // Backups queued just before a pause, or re-added after a network outage,
-    // must not start while the account's photo backup is paused.
-    if (self.uploadFile.uploadFileAutoSync && self.uploadFile.udir.connection.photoBackupPaused) {
-        Debug("Photo backup paused, cancel %@", self.uploadFile.name);
+    if ([self shouldCancelAutomaticBackup]) {
         [self cancel];
         return;
     }
@@ -125,8 +123,21 @@
 
 #pragma mark - Upload Logic
 
+- (BOOL)shouldCancelAutomaticBackup
+{
+    if (!self.uploadFile.uploadFileAutoSync) return NO;
+    SeafConnection *connection = self.uploadFile.udir.connection;
+    NSNumber *generation = self.uploadFile.model.backupPreparationGeneration;
+    return connection.photoBackupPaused ||
+        (generation && generation.unsignedIntegerValue != [connection.photoBackup currentScanGeneration]);
+}
+
 - (void)beginUpload
 {
+    if ([self shouldCancelAutomaticBackup]) {
+        [self cancel];
+        return;
+    }
     if (!self.uploadFile.udir.repoId || !self.uploadFile.udir.path) {
         [self failBeforeTransfer:nil];
         return;

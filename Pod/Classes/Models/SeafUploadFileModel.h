@@ -28,6 +28,10 @@
 
 // Expected filename for post-upload rename.
 @property (nonatomic, copy) NSString *expectedFilename;
+/// Format settings used to choose the filename for an automatic backup.
+@property (nonatomic, strong, nullable) NSNumber *backupLivePhotoSetting;
+@property (nonatomic, strong, nullable) NSNumber *backupJpgSetting;
+@property (nonatomic, strong, nullable) NSNumber *backupPreparationGeneration;
 
 // File editing related
 @property (nonatomic, copy) NSString *editedFileRepoId;

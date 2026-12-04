@@ -551,12 +551,19 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 - (void)setVideoSync:(BOOL)videoSync
 {
     if (self.isVideoSync == videoSync) return;
-    [self setAttribute:[NSNumber numberWithBool:videoSync] forKey:@"videoSync"];
-    if (!videoSync) {
-        [self.photoBackup clearUploadingVideos];
-    } else {
-        [self checkPhotos:true];
+    [self updatePhotoBackupSetting:@(videoSync) forKey:@"videoSync"];
+}
+
+- (void)updatePhotoBackupSetting:(NSNumber *)value forKey:(NSString *)key
+{
+    SeafPhotoBackupTool *backup = self.photoBackup;
+    if (!backup) {
+        [self setAttribute:value forKey:key];
+        return;
     }
+    [backup restartUploadPreparationAfterSettingsChange:^{
+        [self setAttribute:value forKey:key];
+    }];
 }
 
 - (void)setWifiOnly:(BOOL)wifiOnly
@@ -594,7 +601,7 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
 - (void)setUploadLivePhotoEnabled:(BOOL)uploadLivePhotoEnabled {
     if (self.uploadLivePhotoEnabled == uploadLivePhotoEnabled) return;
-    [self setAttribute:[NSNumber numberWithBool:uploadLivePhotoEnabled] forKey:@"uploadLivePhotoEnabled"];
+    [self updatePhotoBackupSetting:@(uploadLivePhotoEnabled) forKey:@"uploadLivePhotoEnabled"];
 }
 // ============ Static photo JPG format setting ============
 // Migration from old "uploadHeicEnabled" key (3.0.9):
@@ -629,7 +636,7 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
 - (void)setUseJpgForStaticPhoto:(BOOL)useJpgForStaticPhoto {
     if (self.useJpgForStaticPhoto == useJpgForStaticPhoto) return;
-    [self setAttribute:[NSNumber numberWithBool:useJpgForStaticPhoto] forKey:@"useJpgForStaticPhoto"];
+    [self updatePhotoBackupSetting:@(useJpgForStaticPhoto) forKey:@"useJpgForStaticPhoto"];
 }
 // ============ End of Static photo JPG format setting ============
 

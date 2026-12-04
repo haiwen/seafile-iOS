@@ -719,6 +719,7 @@ static BOOL SeafFPResponseHasListing(id JSON)
     // Keep the first entry in directory order when multiple names compare equal.
     NSArray<NSString *> *sortedKeys = [keys sortedArrayWithOptions:NSSortStable usingComparator:compareNames];
     return ^NSString *(NSString *name) {
+        if (!name) return nil;
         NSString *key = name.precomposedStringWithCanonicalMapping;
         NSUInteger index = [sortedKeys indexOfObject:key
                                         inSortedRange:NSMakeRange(0, sortedKeys.count)

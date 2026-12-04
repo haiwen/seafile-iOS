@@ -338,39 +338,11 @@ enum {
 }
 
 - (IBAction)enableUploadHeicFlip:(UISwitch *)sender {
-    Debug("enableUploadHeicFlip: sender.on=%d", sender.on);
-    if (sender.on) {
-        // Enable the feature - new Live Photos will be uploaded as Motion Photos
-        [_connection setUploadLivePhotoEnabled:YES];
-        
-        // If auto sync is enabled and backup directory is configured, trigger photo check
-        if (_connection.isAutoSync && _connection.autoSyncRepo) {
-            if (_connection.photoBackup && _connection.photoBackup.syncDir) {
-                Debug("enableUploadHeicFlip: auto sync enabled and syncDir ready, triggering checkPhotos");
-                [_connection checkPhotos:YES];
-            } else {
-                Debug("enableUploadHeicFlip: auto sync enabled but syncDir not ready, will check when ready");
-            }
-        } else {
-            Debug("enableUploadHeicFlip: auto sync not enabled or no backup repo, just saving setting");
-        }
-    } else {
-        Debug("enableUploadHeicFlip: turning off, set uploadLivePhotoEnabled=NO");
-        [_connection setUploadLivePhotoEnabled:NO];
-    }
+    _connection.uploadLivePhotoEnabled = sender.on;
 }
 
 - (IBAction)useJpgForStaticPhotoFlip:(UISwitch *)sender {
-    Debug("useJpgForStaticPhotoFlip: sender.on=%d", sender.on);
-    [_connection setUseJpgForStaticPhoto:sender.on];
-    
-    // If auto sync is enabled and backup directory is configured, trigger photo check
-    if (_connection.isAutoSync && _connection.autoSyncRepo) {
-        if (_connection.photoBackup && _connection.photoBackup.syncDir) {
-            Debug("useJpgForStaticPhotoFlip: triggering checkPhotos");
-            [_connection checkPhotos:YES];
-        }
-    }
+    _connection.useJpgForStaticPhoto = sender.on;
 }
 
 // Handles the toggle of the TouchID/FaceID switch.

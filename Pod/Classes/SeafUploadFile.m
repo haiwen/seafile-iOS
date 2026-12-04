@@ -203,11 +203,13 @@
 }
 
 - (BOOL)uploadLivePhoto {
-    return self.udir.connection.isUploadLivePhotoEnabled;
+    NSNumber *setting = self.model.backupLivePhotoSetting;
+    return setting ? setting.boolValue : self.udir.connection.isUploadLivePhotoEnabled;
 }
 
 - (BOOL)useJpgForStaticPhoto {
-    return self.udir.connection.isUseJpgForStaticPhoto;
+    NSNumber *setting = self.model.backupJpgSetting;
+    return setting ? setting.boolValue : self.udir.connection.isUseJpgForStaticPhoto;
 }
 
 - (NSString *)strContent {
