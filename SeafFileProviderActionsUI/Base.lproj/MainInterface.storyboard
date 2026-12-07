@@ -15,14 +15,14 @@
                         <rect key="frame" x="0.0" y="0.0" width="350" height="400"/>
                         <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                         <subviews>
-                            <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text=" TouchID is Enabled " textAlignment="center" lineBreakMode="tailTruncation" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" translatesAutoresizingMaskIntoConstraints="NO" id="gdj-d0-nZ2">
-                                <rect key="frame" x="73" y="167" width="204.5" height="26.5"/>
+                            <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text="Seafile" textAlignment="center" lineBreakMode="wordWrap" numberOfLines="0" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" translatesAutoresizingMaskIntoConstraints="NO" id="gdj-d0-nZ2">
+                                <rect key="frame" x="25" y="167" width="300" height="26.5"/>
                                 <accessibility key="accessibilityConfiguration" identifier="FPUInternalActionContentLabelIdentifier"/>
                                 <fontDescription key="fontDescription" type="boldSystem" pointSize="22"/>
                                 <nil key="textColor"/>
                                 <nil key="highlightedColor"/>
                             </label>
-                            <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text="Files cannot be used whith TouchID.If you would like to use Files,please open Seafile and disable TouchID" textAlignment="center" lineBreakMode="tailTruncation" numberOfLines="0" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" translatesAutoresizingMaskIntoConstraints="NO" id="Fwj-fa-AqO">
+                            <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" textAlignment="center" lineBreakMode="wordWrap" numberOfLines="0" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" translatesAutoresizingMaskIntoConstraints="NO" id="Fwj-fa-AqO">
                                 <rect key="frame" x="25" y="223.5" width="300" height="54"/>
                                 <accessibility key="accessibilityConfiguration" identifier="FPUInternalActionTypeLabelIdentifier"/>
                                 <fontDescription key="fontDescription" type="system" pointSize="15"/>
@@ -48,7 +48,10 @@
                             <constraint firstItem="gdj-d0-nZ2" firstAttribute="centerX" secondItem="zTo-CZ-ppy" secondAttribute="centerX" id="Lzv-xm-Pq8"/>
                             <constraint firstItem="Fwj-fa-AqO" firstAttribute="top" secondItem="gdj-d0-nZ2" secondAttribute="bottom" constant="30" id="RaY-OX-raY"/>
                             <constraint firstItem="Fwj-fa-AqO" firstAttribute="leading" secondItem="zTo-CZ-ppy" secondAttribute="leading" constant="25" id="Wlf-ic-xfe"/>
-                            <constraint firstItem="gdj-d0-nZ2" firstAttribute="centerY" secondItem="zTo-CZ-ppy" secondAttribute="centerY" constant="-20" id="mXB-bH-zc8"/>
+                            <constraint firstItem="gdj-d0-nZ2" firstAttribute="centerY" secondItem="zTo-CZ-ppy" secondAttribute="centerY" constant="-20" priority="750" id="mXB-bH-zc8"/>
+                            <constraint firstItem="gdj-d0-nZ2" firstAttribute="leading" secondItem="zTo-CZ-ppy" secondAttribute="leading" constant="25" id="i56-Ld-gTl"/>
+                            <constraint firstItem="zTo-CZ-ppy" firstAttribute="trailing" secondItem="gdj-d0-nZ2" secondAttribute="trailing" constant="25" id="i56-Tr-gTl"/>
+                            <constraint firstItem="gdj-d0-nZ2" firstAttribute="top" relation="greaterThanOrEqual" secondItem="Vdh-Gp-eV6" secondAttribute="top" constant="60" id="i56-Tp-gTl"/>
                             <constraint firstItem="zTo-CZ-ppy" firstAttribute="trailing" secondItem="Fwj-fa-AqO" secondAttribute="trailing" constant="25" id="sDU-6c-lIW"/>
                         </constraints>
                         <viewLayoutGuide key="safeArea" id="zTo-CZ-ppy"/>

@@ -88,6 +88,26 @@ static NSString * const kSeafFPStoreDirectory = @"fileprovider";
     return [identifier hasPrefix:kSeafFPDomainPrefix];
 }
 
++ (BOOL)isFilesAccessBlockedWithTouchId:(BOOL)touchIdEnabled allowFilesApp:(BOOL)allowFilesApp
+{
+    return touchIdEnabled && !allowFilesApp;
+}
+
++ (BOOL)touchIdEnabledInSettings:(id)settings fallback:(BOOL)fallback
+{
+    if (![settings isKindOfClass:[NSDictionary class]]) return fallback;
+    // Same key as SeafConnection touchIdEnabled / setTouchIdEnabled:; change both together.
+    id value = ((NSDictionary *)settings)[@"touchIdEnabled"];
+    return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : NO;
+}
+
++ (BOOL)touchIdEnabledWithStoredValue:(id)stored settings:(id)settings fallback:(BOOL)fallback
+{
+    // Same test as SeafConnection touchIdEnabled; change both together.
+    if ([stored respondsToSelector:@selector(boolValue)]) return [stored boolValue];
+    return [self touchIdEnabledInSettings:settings fallback:fallback];
+}
+
 + (NSData *)versionComponentData:(NSString *)string
 {
     static const NSUInteger kComponentMaxLength = 128;

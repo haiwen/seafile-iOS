@@ -249,9 +249,14 @@ static AFHTTPRequestSerializer <AFURLRequestSerialization> * _requestSerializer;
     return _localUploadDir;
 }
 
+- (NSString *)settingsStorageKey
+{
+    return [self.accountIdentifier stringByAppendingString:@"/settings"];
+}
+
 - (void)saveSettings
 {
-    [SeafStorage.sharedObject setObject:_settings forKey:[self.accountIdentifier stringByAppendingString:@"/settings"]];
+    [SeafStorage.sharedObject setObject:_settings forKey:[self settingsStorageKey]];
 }
 
 - (void)clearSettings {
@@ -259,10 +264,60 @@ static AFHTTPRequestSerializer <AFURLRequestSerialization> * _requestSerializer;
     [self saveSettings];
 }
 
+/// Serializes the read-merge-write below within this process.
++ (NSObject *)settingsWriteLock
+{
+    static NSObject *lock;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [NSObject new];
+    });
+    return lock;
+}
+
 - (void)setAttribute:(id)anObject forKey:(NSString *)aKey
 {
+    if (!aKey) return;
     [Utils dict:_settings setObject:anObject forKey:aKey];
-    [self saveSettings];
+    // Merge this one key into what is stored now instead of writing back this
+    // process's whole snapshot. The extensions keep the settings they loaded at
+    // launch, and a late server-info or thumbnail-probe reply there would
+    // otherwise put back stale values over the app's changes, touchIdEnabled
+    // included (issue #562).
+    @synchronized([SeafConnection settingsWriteLock]) {
+        NSString *key = [self settingsStorageKey];
+        id stored = [SeafStorage.sharedObject objectForKey:key];
+        NSMutableDictionary *latest = [stored isKindOfClass:[NSDictionary class]] ? [stored mutableCopy] : [NSMutableDictionary dictionary];
+        [Utils dict:latest setObject:anObject forKey:aKey];
+        [SeafStorage.sharedObject setObject:latest forKey:key];
+    }
+}
+
+/// Called once the account is known at sign-in. A connection made by Add Account
+/// or Edit starts with empty settings, and setAttribute: no longer overwrites what
+/// is stored, so signing in again to an account that is already saved would keep
+/// its old settings on disk while this connection showed the defaults: Face ID off
+/// in Settings yet the Files app still blocked, and photo backup off until the next
+/// launch turned it back on (issue #562). Take the stored settings, keep any key set
+/// only in memory, and save those keys too.
+- (void)adoptStoredSettings
+{
+    @synchronized([SeafConnection settingsWriteLock]) {
+        NSString *key = [self settingsStorageKey];
+        id stored = [SeafStorage.sharedObject objectForKey:key];
+        NSMutableDictionary *merged = [stored isKindOfClass:[NSDictionary class]] ? [stored mutableCopy] : [NSMutableDictionary dictionary];
+        BOOL addedKeys = NO;
+        // Same lock as Utils dict:setObject:forKey:, which setAttribute: uses.
+        @synchronized(_settings) {
+            for (id aKey in _settings) {
+                if ([merged objectForKey:aKey]) continue;
+                [merged setObject:[_settings objectForKey:aKey] forKey:aKey];
+                addedKeys = YES;
+            }
+            [_settings setDictionary:merged];
+        }
+        if (addedKeys) [SeafStorage.sharedObject setObject:merged forKey:key];
+    }
 }
 
 - (id)getAttribute:(NSString *)aKey
@@ -468,15 +523,38 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
     [self setAttribute:[NSNumber numberWithBool:localDecryptionEnabled] forKey:@"localDecryption"];
 }
 
+// Kept under its own key, which only the main app writes (issue #562). Inside
+// the settings dictionary an extension's read-merge-write of another key can
+// interleave with the app's write and put the old value back: Files then stays
+// blocked after Face ID is turned off, or Face ID is silently lost after it is
+// turned on. The File Provider extension reads this key too (SeafFPExtension
+// isBlockedByTouchId).
+- (NSString *)touchIdEnabledKey
+{
+    return [self.accountIdentifier stringByAppendingString:@"/touchIdEnabled"];
+}
+
 - (BOOL)touchIdEnabled
 {
+    id stored = [SeafStorage.sharedObject objectForKey:[self touchIdEnabledKey]];
+    if ([stored respondsToSelector:@selector(boolValue)]) return [stored boolValue];
+    // Not changed since this key was introduced: the copy in settings.
     return [[self getAttribute:@"touchIdEnabled"] booleanValue:false];
 }
 
 - (void)setTouchIdEnabled:(BOOL)touchIdEnabled
 {
     if (self.touchIdEnabled == touchIdEnabled) return;
-    [self setAttribute:[NSNumber numberWithBool:touchIdEnabled] forKey:@"touchIdEnabled"];
+    // Files access is a sub-option of Face ID and always restarts at NO. The order
+    // keeps what another process may read between the two writes no looser than
+    // the state before or after: clear first when turning on, last when turning off.
+    if (touchIdEnabled) self.allowFilesAppWithTouchId = NO;
+    [SeafStorage.sharedObject setObject:@(touchIdEnabled) forKey:[self touchIdEnabledKey]];
+    // Versions before the separate key read only this copy: keep it current so
+    // the choice survives a downgrade. Nothing in this version reads it once the
+    // separate key exists.
+    [self setAttribute:@(touchIdEnabled) forKey:@"touchIdEnabled"];
+    if (!touchIdEnabled) self.allowFilesAppWithTouchId = NO;
 }
 
 - (void)setAutoClearRepoPasswd:(BOOL)autoClearRepoPasswd
@@ -521,6 +599,28 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
     if (self.photoBackupPaused == photoBackupPaused) return;
     [SeafStorage.sharedObject setObject:@(photoBackupPaused) forKey:[self photoBackupPausedKey]];
     [self scheduleCheckAutoSync];
+}
+
+// Kept outside the settings dictionary for the same reason as photoBackupPaused:
+// extensions save their own stale copy of that dictionary.
+- (NSString *)allowFilesAppWithTouchIdKey
+{
+    return [self.accountIdentifier stringByAppendingString:@"/allowFilesAppWithTouchId"];
+}
+
+- (BOOL)allowFilesAppWithTouchId
+{
+    return [[SeafStorage.sharedObject objectForKey:[self allowFilesAppWithTouchIdKey]] boolValue];
+}
+
+- (void)setAllowFilesAppWithTouchId:(BOOL)allow
+{
+    if (self.allowFilesAppWithTouchId == allow) return;
+    if (allow) {
+        [SeafStorage.sharedObject setObject:@YES forKey:[self allowFilesAppWithTouchIdKey]];
+    } else {
+        [SeafStorage.sharedObject removeObjectForKey:[self allowFilesAppWithTouchIdKey]];
+    }
 }
 
 // One serial queue for every account: a quick pause / resume pair finishes in
@@ -954,6 +1054,8 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 {
     [SeafDataTaskManager.sharedObject removeAccountQueue:self];
     [SeafStorage.sharedObject removeObjectForKey:[self photoBackupPausedKey]];
+    [SeafStorage.sharedObject removeObjectForKey:[self allowFilesAppWithTouchIdKey]];
+    [SeafStorage.sharedObject removeObjectForKey:[self touchIdEnabledKey]];
     [SeafStorage.sharedObject removeObjectForKey:_address];
     [SeafStorage.sharedObject removeObjectForKey:self.accountIdentifier];
     [SeafStorage.sharedObject removeObjectForKey:[NSString stringWithFormat:@"%@/settings", self.accountIdentifier]];
@@ -1024,6 +1126,7 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
     [Utils dict:_info setObject:[NSNumber numberWithBool:isshib] forKey:@"isshibboleth"];
     [Utils dict:_info setObject:s2faToken forKey:@"s2faToken"];
     self.accountIdentifier = nil;
+    [self adoptStoredSettings];
     [self saveAccountInfo];
     [self.loginDelegate loginSuccess:self];
     

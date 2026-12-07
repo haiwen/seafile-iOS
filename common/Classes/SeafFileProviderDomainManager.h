@@ -37,7 +37,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (NSString *)domainIdentifierForConnection:(SeafConnection *)conn;
 + (NSString *)displayNameForConnection:(SeafConnection *)conn;
-/// Accounts protected by Touch ID / Face ID never get a domain.
+/// Accounts protected by Touch ID / Face ID get no domain unless the user allowed
+/// Files access for them (issue #562).
 + (BOOL)connectionWantsDomain:(SeafConnection *)conn;
 - (NSFileProviderDomain *)domainForConnection:(SeafConnection *)conn;
 

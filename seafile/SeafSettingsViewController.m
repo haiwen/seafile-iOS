@@ -53,6 +53,11 @@ enum {
     SECTION_LOGOUT,
 };
 
+enum ACCOUNT_CELL {
+    // After the three storyboard rows; only while Face ID / Touch ID is on.
+    CELL_ACCOUNT_FILES_ACCESS = 3,
+};
+
 enum CAMERA_CELL{
     CELL_CAMERA_AUTO = 0,
     CELL_CAMERA_VIDEOS,
@@ -137,6 +142,12 @@ enum {
 @property (strong, nonatomic) UITableViewCell *backupPauseCell;
 @property (strong, nonatomic) UISwitch *backupPauseSwitch;
 @property (strong, nonatomic) UILabel *backupPausedLabel;
+/// Snapshot of whether the "Allow Access in Files App" row is shown (issue #562).
+/// Refreshed only when the whole table reloads.
+@property (nonatomic) BOOL filesAccessRowVisible;
+/// Built once and reused, like backupPauseCell.
+@property (strong, nonatomic) UITableViewCell *filesAccessSwitchCell;
+@property (strong, nonatomic) UISwitch *filesAccessSwitch;
 @property (nonatomic) CGFloat lastLayoutWidth;
 
 
@@ -375,6 +386,7 @@ enum {
 // Handles the toggle of the TouchID/FaceID switch.
 - (IBAction)enableTouchIDSwtichFlip:(id)sender
 {
+    SeafConnection *conn = _connection;
     if (_enableTouchIDSwitch.on) {
         NSError *error = nil;
         LAContext *context = [[LAContext alloc] init];
@@ -389,10 +401,21 @@ enum {
             return;
         }
     }
-    _connection.touchIdEnabled = _enableTouchIDSwitch.on;
-    // touchIdEnabled is persisted synchronously above; Files must not show
-    // an account that is protected by Face ID / Touch ID.
-    [[SeafFileProviderDomainManager shared] ensureDomainForConnection:_connection completion:nil];
+    [self applyTouchIdEnabled:_enableTouchIDSwitch.on connection:conn];
+}
+
+- (void)applyTouchIdEnabled:(BOOL)enabled connection:(SeafConnection *)conn
+{
+    conn.touchIdEnabled = enabled; // also turns Files access off
+    [_enableTouchIDSwitch setOn:enabled animated:NO];
+    // touchIdEnabled is persisted synchronously above; Files must not show an
+    // account that is protected by Face ID / Touch ID unless the user allowed it.
+    [[SeafFileProviderDomainManager shared] ensureDomainForConnection:conn completion:nil];
+    // Shows or hides the Files access row. A full reload, not a section reload:
+    // the Account rows are reused cell instances (storyboard static cells and
+    // filesAccessSwitchCell), and a section reload that changes the row count
+    // leaves them at stale heights.
+    [self reloadTableData];
 }
 
 // Handles the toggle of the background sync switch.
@@ -422,6 +445,7 @@ enum {
     [super viewDidLoad];
     self.wikiSectionVisible = _connection.isServerWikiSupported;
     self.backupControlRowVisible = [self shouldShowBackupControlRow];
+    self.filesAccessRowVisible = [self shouldShowFilesAccessRow];
     _nameCell.textLabel.text = NSLocalizedString(@"Username", @"Seafile");
     _nameCell.detailTextLabel.textColor = BAR_COLOR_ORANGE;
     _nameCell.detailTextLabel.text = NSLocalizedString(@"Switch Account", @"Seafile");
@@ -705,6 +729,7 @@ enum {
 {
     self.wikiSectionVisible = _connection.isServerWikiSupported;
     self.backupControlRowVisible = [self shouldShowBackupControlRow];
+    self.filesAccessRowVisible = [self shouldShowFilesAccessRow];
     [self.tableView reloadData];
 }
 
@@ -759,6 +784,19 @@ enum {
         && indexPath.row == [self backupControlRow];
 }
 
+/// Face ID / Touch ID keeps the account out of Files unless this row allows it.
+- (BOOL)shouldShowFilesAccessRow
+{
+    return _connection.touchIdEnabled;
+}
+
+- (BOOL)isFilesAccessIndexPath:(NSIndexPath *)indexPath
+{
+    return indexPath.section == SECTION_ACCOUNT
+        && self.filesAccessRowVisible
+        && indexPath.row == CELL_ACCOUNT_FILES_ACCESS;
+}
+
 /// Maps a logical section index to the corresponding storyboard section index.
 /// SECTION_DISPLAY is fully programmatic (no storyboard counterpart),
 /// so sections after it are shifted by -1.
@@ -790,6 +828,14 @@ enum {
         return 1;
     }
     NSInteger count = [super tableView:tableView numberOfRowsInSection:[self storyboardSectionForSection:section]];
+    if (section == SECTION_ACCOUNT) {
+        NSAssert(count == CELL_ACCOUNT_FILES_ACCESS,
+                 @"Account storyboard has %ld rows, expected %ld; update CELL_ACCOUNT_FILES_ACCESS",
+                 (long)count, (long)CELL_ACCOUNT_FILES_ACCESS);
+        if (self.filesAccessRowVisible) {
+            count += 1;
+        }
+    }
     if (section == SECTION_CAMERA) {
         NSAssert(count == CELL_CAMERA_MANAGE_PHOTOS,
                  @"Camera storyboard has %ld rows, expected %ld; update CELL_CAMERA_MANAGE_PHOTOS",
@@ -813,6 +859,8 @@ enum {
         cell = [self manageSelectedPhotosCell];
     } else if ([self isBackupControlIndexPath:indexPath]) {
         cell = [self backupControlCell];
+    } else if ([self isFilesAccessIndexPath:indexPath]) {
+        cell = [self filesAccessCell];
     } else {
         cell = [super tableView:tableView cellForRowAtIndexPath:[self storyboardIndexPathForIndexPath:indexPath]];
     }
@@ -825,7 +873,8 @@ enum {
 - (void)configureSettingsAccessoryForCell:(UITableViewCell *)cell atIndexPath:(NSIndexPath *)indexPath
 {
     // Appearance cell keeps its segmented-control accessoryView untouched.
-    if ([self isAppearanceIndexPath:indexPath] || [self isBackupControlIndexPath:indexPath]) {
+    if ([self isAppearanceIndexPath:indexPath] || [self isBackupControlIndexPath:indexPath]
+        || [self isFilesAccessIndexPath:indexPath]) {
         cell.accessoryType = UITableViewCellAccessoryNone;
     } else
     // Check if this is the logout cell, privacy policy, or manage-selected-photos cell
@@ -884,7 +933,8 @@ static void ConfigureSettingsLabel(UILabel *label, UIFont *font)
     UILabel *title = cell.textLabel;
     UILabel *detail = cell.detailTextLabel;
     ConfigureSettingsLabel(title, font);
-    ConfigureSettingsLabel(detail, cell == self.backupPauseCell ? [UIFont systemFontOfSize:14.0] : font);
+    BOOL smallDetail = cell == self.backupPauseCell || cell == self.filesAccessSwitchCell;
+    ConfigureSettingsLabel(detail, smallDetail ? [UIFont systemFontOfSize:14.0] : font);
     for (UIView *view in cell.contentView.subviews) {
         if (view != title && view != detail && [view isKindOfClass:UILabel.class]) {
             ConfigureSettingsLabel((UILabel *)view, font);
@@ -947,7 +997,7 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
 - (NSInteger)tableView:(UITableView *)tableView indentationLevelForRowAtIndexPath:(NSIndexPath *)indexPath
 {
     if ([self isAppearanceIndexPath:indexPath] || [self isManageSelectedPhotosIndexPath:indexPath]
-        || [self isBackupControlIndexPath:indexPath]) {
+        || [self isBackupControlIndexPath:indexPath] || [self isFilesAccessIndexPath:indexPath]) {
         return 1;
     }
     return [super tableView:tableView indentationLevelForRowAtIndexPath:[self storyboardIndexPathForIndexPath:indexPath]];
@@ -1007,6 +1057,96 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
     [self reloadSectionIfConsistent:SECTION_CAMERA];
     SeafAppDelegate *appdelegate = (SeafAppDelegate *)[[UIApplication sharedApplication] delegate];
     [appdelegate checkBackgroundUploadStatus];
+}
+
+#pragma mark - Files access with Face ID / Touch ID (issue #562)
+
+- (UITableViewCell *)filesAccessCell
+{
+    if (!self.filesAccessSwitchCell) {
+        UITableViewCell *cell = [[SeafSettingsCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        cell.textLabel.text = NSLocalizedString(@"Allow Access in Files App", @"Seafile");
+        cell.detailTextLabel.textColor = [SeafTheme secondaryText];
+        UISwitch *accessSwitch = [[UISwitch alloc] init];
+        accessSwitch.accessibilityIdentifier = @"allow_files_app_switch";
+        accessSwitch.accessibilityLabel = cell.textLabel.text;
+        [accessSwitch addTarget:self action:@selector(filesAccessSwitchFlip:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = accessSwitch;
+        self.filesAccessSwitchCell = cell;
+        self.filesAccessSwitch = accessSwitch;
+    }
+    BOOL allowed = _connection.allowFilesAppWithTouchId;
+    [self.filesAccessSwitch setOn:allowed animated:NO];
+    self.filesAccessSwitchCell.detailTextLabel.text = allowed
+        ? NSLocalizedString(@"This account is available in the Files app and other apps' file pickers, where Seafile's Face ID / Touch ID lock does not protect it.", @"Seafile")
+        : NSLocalizedString(@"This account won't appear in the Files app or other apps' file pickers while Face ID / Touch ID is on.", @"Seafile");
+    return self.filesAccessSwitchCell;
+}
+
+- (void)filesAccessSwitchFlip:(UISwitch *)sender
+{
+    SeafConnection *conn = _connection;
+    BOOL allow = sender.on;
+    void (^apply)(BOOL) = ^(BOOL confirmed) {
+        if (conn != self->_connection) return; // account switched while the alert was up
+        if (!confirmed) {
+            [sender setOn:!allow animated:YES];
+            return;
+        }
+        conn.allowFilesAppWithTouchId = allow;
+        // Persisted synchronously above; adds or removes the domain to match.
+        [[SeafFileProviderDomainManager shared] ensureDomainForConnection:conn completion:nil];
+        [self refreshFilesAccessRow];
+    };
+    if (allow) {
+        [self confirmAllowFilesAccess:apply];
+    } else {
+        [self confirmRemovalFromFilesApp:apply];
+    }
+}
+
+/// Only the subtitle and the row height change. A section reload would hand the
+/// same cached cell back to the table, which then keeps the cell at its old
+/// height, so update it in place and let the table re-measure the row.
+- (void)refreshFilesAccessRow
+{
+    if (!self.isViewLoaded || !self.filesAccessRowVisible) return;
+    [self filesAccessCell];
+    [self.tableView performBatchUpdates:nil completion:nil];
+}
+
+- (void)confirmAllowFilesAccess:(void (^)(BOOL confirmed))completion
+{
+    [self confirmWithTitle:NSLocalizedString(@"Allow Access in Files App?", @"Seafile")
+                   message:NSLocalizedString(@"Files from this account will be available in the Files app, other apps' file pickers and system search, without Seafile's Face ID / Touch ID lock.", @"Seafile")
+              confirmTitle:NSLocalizedString(@"Allow", @"Seafile")
+               destructive:NO
+                completion:completion];
+}
+
+/// Removing a domain is RemoveAll only: Files edits that are not uploaded yet are lost.
+- (void)confirmRemovalFromFilesApp:(void (^)(BOOL confirmed))completion
+{
+    [self confirmWithTitle:NSLocalizedString(@"Remove from Files App?", @"Seafile")
+                   message:NSLocalizedString(@"Changes made in the Files app that haven't been uploaded yet will be lost, and downloaded copies will be removed from this device. Make sure your changes have been uploaded first.", @"Seafile")
+              confirmTitle:NSLocalizedString(@"Continue", @"Seafile")
+               destructive:YES
+                completion:completion];
+}
+
+- (void)confirmWithTitle:(NSString *)title message:(NSString *)message
+            confirmTitle:(NSString *)confirmTitle destructive:(BOOL)destructive
+              completion:(void (^)(BOOL confirmed))completion
+{
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", @"Seafile")
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *action) { completion(NO); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:confirmTitle
+                                              style:destructive ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) { completion(YES); }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)appearanceSegmentedChanged:(UISegmentedControl *)sender
