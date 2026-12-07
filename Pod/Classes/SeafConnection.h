@@ -154,7 +154,14 @@ extern NSNotificationName const SeafServerInfoUpdatedNotification;
 
 @property (readwrite, nonatomic) BOOL autoClearRepoPasswd; ///< Indicates whether to automatically clear repository passwords.
 @property (readwrite, nonatomic) BOOL localDecryptionEnabled;///< Indicates whether local decryption is enabled.
-@property (readwrite, nonatomic) BOOL touchIdEnabled;///< Indicates whether Touch ID is enabled for authentication.
+/// Whether Touch ID / Face ID locks this account. Kept under its own key, written only by
+/// the main app, outside the settings dictionary (issue #562); accounts not changed since
+/// then fall back to the copy in settings, which is still written for older versions.
+@property (readwrite, nonatomic) BOOL touchIdEnabled;
+/// Issue #562: while Touch ID / Face ID is on, still list this account in the Files app and
+/// other apps' file pickers. Default NO. Kept outside the settings dictionary (see
+/// photoBackupPausedKey); setting touchIdEnabled either way resets it to NO.
+@property (readwrite, nonatomic) BOOL allowFilesAppWithTouchId;
 @property (readonly) NSURLCredential *_Nullable clientCred;///< Client credentials for authentication.
 
 @property (assign,nonatomic) BOOL inAutoSync;///< Indicates whether the connection is currently in auto-sync mode.
@@ -438,6 +445,8 @@ extern NSNotificationName const SeafServerInfoUpdatedNotification;
 
 /**
  * Sets a given attribute in the connection's settings dictionary.
+ * Only this key is merged into the stored settings, so values other processes
+ * saved since this connection loaded its settings are kept.
  * @param anObject The object to store in the settings.
  * @param aKey The key under which to store the object.
  */

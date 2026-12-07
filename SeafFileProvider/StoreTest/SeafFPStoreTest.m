@@ -1690,6 +1690,40 @@ static void runLocalLockTests(void)
     [s close];
 }
 
+/// Issue #562: Face ID / Touch ID combined with "Allow Access in Files App".
+static void runFilesAccessRuleTests(void)
+{
+    CHECK(![SeafFPIdentifier isFilesAccessBlockedWithTouchId:NO allowFilesApp:NO], @"no Face ID: not blocked");
+    CHECK(![SeafFPIdentifier isFilesAccessBlockedWithTouchId:NO allowFilesApp:YES], @"no Face ID, stale allow: not blocked");
+    CHECK([SeafFPIdentifier isFilesAccessBlockedWithTouchId:YES allowFilesApp:NO], @"Face ID without Files access: blocked");
+    CHECK(![SeafFPIdentifier isFilesAccessBlockedWithTouchId:YES allowFilesApp:YES], @"Face ID with Files access: not blocked");
+
+    // Unreadable or missing settings fall back to the caller's snapshot.
+    CHECK([SeafFPIdentifier touchIdEnabledInSettings:nil fallback:YES], @"nil keeps fallback YES");
+    CHECK(![SeafFPIdentifier touchIdEnabledInSettings:nil fallback:NO], @"nil keeps fallback NO");
+    CHECK([SeafFPIdentifier touchIdEnabledInSettings:@"x" fallback:YES], @"non-dictionary keeps fallback");
+    // A readable dictionary is read like SeafConnection getAttribute: + booleanValue:false.
+    CHECK(![SeafFPIdentifier touchIdEnabledInSettings:@{} fallback:YES], @"missing key is NO");
+    CHECK([SeafFPIdentifier touchIdEnabledInSettings:@{@"touchIdEnabled": @YES} fallback:NO], @"@YES");
+    CHECK(![SeafFPIdentifier touchIdEnabledInSettings:@{@"touchIdEnabled": @NO} fallback:YES], @"@NO");
+    CHECK([SeafFPIdentifier touchIdEnabledInSettings:@{@"touchIdEnabled": @"1"} fallback:NO], @"string 1 is YES, as boolValue");
+    CHECK(![SeafFPIdentifier touchIdEnabledInSettings:@{@"touchIdEnabled": @"0"} fallback:YES], @"string 0 is NO");
+    CHECK(![SeafFPIdentifier touchIdEnabledInSettings:@{@"touchIdEnabled": [NSNull null]} fallback:YES], @"NSNull is NO");
+
+    // The account's own touchIdEnabled key wins over a stale copy in settings,
+    // in both directions (an extension can put the old copy back there).
+    NSDictionary *staleOn = @{@"touchIdEnabled": @YES};
+    NSDictionary *staleOff = @{@"touchIdEnabled": @NO};
+    CHECK(![SeafFPIdentifier touchIdEnabledWithStoredValue:@NO settings:staleOn fallback:YES], @"own key NO beats settings YES");
+    CHECK([SeafFPIdentifier touchIdEnabledWithStoredValue:@YES settings:staleOff fallback:NO], @"own key YES beats settings NO");
+    CHECK([SeafFPIdentifier touchIdEnabledWithStoredValue:@YES settings:nil fallback:NO], @"own key YES with unreadable settings");
+    // No own key yet (not changed since it was introduced): read settings as before.
+    CHECK([SeafFPIdentifier touchIdEnabledWithStoredValue:nil settings:staleOn fallback:NO], @"no own key: settings YES");
+    CHECK(![SeafFPIdentifier touchIdEnabledWithStoredValue:nil settings:staleOff fallback:YES], @"no own key: settings NO");
+    CHECK([SeafFPIdentifier touchIdEnabledWithStoredValue:nil settings:nil fallback:YES], @"no own key, unreadable settings: fallback");
+    CHECK([SeafFPIdentifier touchIdEnabledWithStoredValue:[NSNull null] settings:staleOn fallback:NO], @"unusable own key: settings");
+}
+
 int main(void) {
     @autoreleasepool {
         gTestDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"seaf-fp-store-test-%@", [NSUUID UUID].UUIDString]];
@@ -1978,6 +2012,7 @@ int main(void) {
         runMoveJournalTerminalStateTests();
         runReviewFollowupTests();
         runLegacyOrphanMigrationTests();
+        runFilesAccessRuleTests();
 
 
         // identifier helpers
