@@ -82,7 +82,11 @@ static const NSTimeInterval kSeafFPSignalCoalesceInterval = 0.5;
 
 + (BOOL)connectionWantsDomain:(SeafConnection *)conn
 {
-    return conn.username.length > 0 && conn.address.length > 0 && !conn.touchIdEnabled;
+    // The same touchIdEnabled the app's Face ID lock reads (its own key, written
+    // only by the main app), so the domain always matches what the app enforces.
+    return conn.username.length > 0 && conn.address.length > 0
+        && ![SeafFPIdentifier isFilesAccessBlockedWithTouchId:conn.touchIdEnabled
+                                                allowFilesApp:conn.allowFilesAppWithTouchId];
 }
 
 - (NSFileProviderDomain *)domainForConnection:(SeafConnection *)conn
