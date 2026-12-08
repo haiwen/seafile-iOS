@@ -184,14 +184,18 @@ static SeafRealmManager* instance;
 }
 
 - (NSSet<NSString *> *)cachedPhotoIdentifiersForAccount:(NSString *)account {
-    RLMResults<SeafCachePhoto *> *photos = [SeafCachePhoto objectsWhere:@"account == %@", account];
-    NSMutableSet<NSString *> *identifiers = [NSMutableSet setWithCapacity:photos.count];
-    for (SeafCachePhoto *photo in photos) {
-        if (photo.identifier) {
-            [identifiers addObject:photo.identifier];
+    @autoreleasepool {
+        RLMResults<SeafCachePhoto *> *photos = [SeafCachePhoto objectsWhere:@"account == %@", account];
+        NSMutableSet<NSString *> *identifiers = [NSMutableSet setWithCapacity:photos.count];
+        for (SeafCachePhoto *photo in photos) {
+            @autoreleasepool {
+                if (photo.identifier) {
+                    [identifiers addObject:photo.identifier];
+                }
+            }
         }
+        return [identifiers copy];
     }
-    return [identifiers copy];
 }
 
 //V2.9.27 delete the not uploaded photo in realm.

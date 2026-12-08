@@ -29,9 +29,9 @@
 // Expected filename for post-upload rename.
 @property (nonatomic, copy) NSString *expectedFilename;
 /// Format settings used to choose the filename for an automatic backup.
-@property (nonatomic, strong, nullable) NSNumber *backupLivePhotoSetting;
-@property (nonatomic, strong, nullable) NSNumber *backupJpgSetting;
-@property (nonatomic, strong, nullable) NSNumber *backupPreparationGeneration;
+@property (nonatomic, strong) NSNumber *backupLivePhotoSetting;
+@property (nonatomic, strong) NSNumber *backupJpgSetting;
+@property (nonatomic, strong) NSNumber *backupPreparationGeneration;
 
 // Resumable upload: persistent id of this upload task (a UUID unless the
 // creator sets a stable one, e.g. photo backup or the Files app).

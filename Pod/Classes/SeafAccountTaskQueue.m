@@ -149,7 +149,7 @@
 - (BOOL)enqueueUploadTask:(SeafUploadFile *)ufile priority:(NSOperationQueuePriority)priority {
     // Check if the task already exists
     for (SeafUploadOperation *op in self.uploadQueue.operations) {
-        if ([op.uploadFile.lpath isEqual:ufile.lpath]) {
+        if (!op.isCancelled && !op.isFinished && [op.uploadFile.lpath isEqual:ufile.lpath]) {
             return NO;
         }
     }
@@ -713,62 +713,6 @@
         [self removeTask:file fromArray:self.ongoingTasks];
     }
 
-    [self postUploadTaskStatusChangedNotification];
-}
-
-- (void)cancelAutoSyncVideoTasks {
-    [self.uploadQueue setSuspended:YES];
-
-    // Iterate through ongoingTasks
-    @synchronized (self.ongoingTasks) {
-        NSArray *ongoingTasksCopy = [self.ongoingTasks copy];
-        for (SeafUploadFile *ufile in ongoingTasksCopy) {
-            if (ufile.uploadFileAutoSync && ufile.udir.connection == self.conn && !ufile.isImageFile) {
-                // Find the corresponding SeafUploadOperation
-                for (SeafUploadOperation *op in self.uploadQueue.operations) {
-                    if (op.uploadFile == ufile) {
-                        [self safelyRemoveObserversFromOperation:op];
-                        [op cancel];
-                        break;
-                    }
-                }
-                // Remove from ongoingTasks and add to cancelledTasks
-                [self removeTask:ufile fromArray:self.ongoingTasks];
-            }
-        }
-    }
-
-    // Iterate through waitingTasks
-    @synchronized (self.waitingTasks) {
-        NSArray *waitingTasksCopy = [self.waitingTasks copy];
-        for (SeafUploadFile *ufile in waitingTasksCopy) {
-            if (ufile.uploadFileAutoSync && ufile.udir.connection == self.conn && !ufile.isImageFile) {
-                // Find the corresponding SeafUploadOperation
-                for (SeafUploadOperation *op in self.uploadQueue.operations) {
-                    if (op.uploadFile == ufile) {
-                        [self safelyRemoveObserversFromOperation:op];
-                        [op cancel];
-                        break;
-                    }
-                }
-                // Remove from waitingTasks and add to cancelledTasks
-                [self removeTask:ufile fromArray:self.waitingTasks];
-            }
-        }
-    }
-    
-    @synchronized(self.pendingUploadTasks) {
-        for (NSInteger i = self.pendingUploadTasks.count - 1; i >= 0; i--) {
-            SeafUploadFile *ufile = self.pendingUploadTasks[i];
-            if (ufile.uploadFileAutoSync && ufile.udir.connection == self.conn) {
-                [self.pendingUploadTasks removeObjectAtIndex:i]; // Remove elements that meet the condition
-            }
-        }
-    }
-    
-    [self.uploadQueue setSuspended:NO];
-
-    // Send task status update notification
     [self postUploadTaskStatusChangedNotification];
 }
 

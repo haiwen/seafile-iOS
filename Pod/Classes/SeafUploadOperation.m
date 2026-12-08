@@ -86,6 +86,9 @@
             answered = YES;
         }
         if (self.isCancelled) {
+            if (self.uploadFile.uploadFileAutoSync) {
+                [self.uploadFile cleanup];
+            }
             [self completeOperation];
             return;
         }
@@ -230,6 +233,10 @@
 - (void)doUpload:(SeafConnection *)connection repo:(NSString *)repoId path:(NSString *)uploadpath
 {
     if (self.isCancelled) return;
+    if ([self shouldCancelAutomaticBackup]) {
+        [self cancel];
+        return;
+    }
     [self refreshSourceSnapshot];
     // Before choosing how to send: the account's cooldown and the task's rebuild
     // budget hold either way, so turning segmenting off never lifts them.
@@ -306,6 +313,10 @@
         __strong typeof(weakSelf) strongSelf = weakSelf;
         // Cancellation already reported the outcome; do not start the upload request.
         if (!strongSelf || strongSelf.isCancelled) return;
+        if ([strongSelf shouldCancelAutomaticBackup]) {
+            [strongSelf cancel];
+            return;
+        }
         NSString *url = [JSON stringByAppendingString:@"?ret-json=true"];
         [strongSelf uploadByFile:connection url:url path:uploadpath update:strongSelf.uploadFile.overwrite];
     } failure:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error) {
@@ -382,6 +393,10 @@
         [self cancel];
     }
 #endif
+    if ([self shouldCancelAutomaticBackup]) {
+        [self cancel];
+        return;
+    }
     // A pause can cancel the operation on another thread at any point after
     // -doUpload: looked; started anyway, the session would go on sending with
     // nobody waiting for it (PR #564 review).

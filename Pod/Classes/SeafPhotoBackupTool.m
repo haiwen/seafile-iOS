@@ -26,6 +26,10 @@
 
 @property (nonatomic, copy) NSString * _Nonnull localUploadDir;
 
+@property (nonatomic, strong) NSMutableSet<NSString *> *photosSet;
+
+@property (nonatomic, copy) NSString *stagingRunIdentifier;
+
 @property (nonatomic, strong) dispatch_queue_t photoCheckQueue;
 
 @property (nonatomic, strong) dispatch_queue_t photoPickupQueue;
@@ -71,6 +75,7 @@
         self.localUploadDir = localUploadDir;
         _photoFailures = [NSMutableDictionary dictionary];
         _scanStartLock = [[NSObject alloc] init];
+        _stagingRunIdentifier = [[NSUUID UUID].UUIDString substringToIndex:8];
         [[PHPhotoLibrary sharedPhotoLibrary] registerChangeObserver:self];
     }
     return self;
@@ -83,13 +88,20 @@
         self.inCheckPhotos = false;
         _photoFailures = [NSMutableDictionary dictionary];
         _scanStartLock = [[NSObject alloc] init];
+        _stagingRunIdentifier = [[NSUUID UUID].UUIDString substringToIndex:8];
     }
     return self;
+}
+
+- (NSString *)stagingPathForFilename:(NSString *)filename generation:(NSUInteger)generation {
+    NSString *subdir = [NSString stringWithFormat:@"backup-%@-%lu", self.stagingRunIdentifier ?: @"run", (unsigned long)generation];
+    return [[self.localUploadDir stringByAppendingPathComponent:subdir] stringByAppendingPathComponent:filename];
 }
 
 - (void)prepareForBackup {
     @synchronized(self) {
         _photosArray = [[NSMutableArray alloc] init];
+        _photosSet = [[NSMutableSet alloc] init];
     }
 }
 
@@ -100,6 +112,7 @@
         // array or start a second upload batch across a pause / resume.
         _scanGeneration += 1;
         _photosArray = nil;
+        _photosSet = nil;
         _inCheckPhotos = false;
         _fetchResult = nil;
         _syncDir = nil;
@@ -111,6 +124,7 @@
     @synchronized(self.scanStartLock) {
         @synchronized(self) {
             _scanGeneration += 1;
+            _inCheckPhotos = false;
         }
     }
 }
@@ -118,7 +132,7 @@
 - (void)restartUploadPreparationAfterSettingsChange:(dispatch_block_t)change {
     @synchronized(self.scanStartLock) {
         [self invalidateUploadPreparation];
-        change();
+        if (change) change();
     }
     if (self.inAutoSync && self.syncDir && !self.connection.photoBackupPaused) {
         [self checkPhotos:YES];
@@ -175,7 +189,7 @@
 - (void)prunePhotoFailures {
     NSSet *queued = nil;
     @synchronized(self) {
-        queued = [NSSet setWithArray:self.photosArray ?: @[]];
+        queued = [_photosSet copy] ?: [NSSet set];
     }
     @synchronized (self.photoFailures) {
         for (NSString *localIdentifier in self.photoFailures.allKeys) {
@@ -227,11 +241,15 @@
     
     @synchronized(self.scanStartLock) {
         if ([self currentScanGeneration] != generation) return;
-        if (force && _connection.firstTimeSync) {
-            _connection.firstTimeSync = false;
-        }
-        @synchronized(self) {
-            _inCheckPhotos = false;
+        if (force) {
+            if (_connection.firstTimeSync) {
+                _connection.firstTimeSync = false;
+            }
+            @synchronized(self) {
+                if (_inCheckGeneration == generation) {
+                    _inCheckPhotos = false;
+                }
+            }
         }
     }
     [self pickPhotosForUploadForGeneration:generation];
@@ -268,7 +286,7 @@
         dispatch_async(self.photoPickupQueue, ^{
             [self doPickPhotosForUploadWithDir:loadedDir generation:generation];
             @synchronized(self) {
-                if (self->_photoBatchPreparationGeneration == batchGeneration) {
+                if ([self->_photoBatchPreparationGeneration isEqualToNumber:batchGeneration]) {
                     self->_photoBatchPreparationGeneration = nil;
                 }
             }
@@ -329,7 +347,10 @@
             }
             SeafPhotoAsset *photoAsset = [[SeafPhotoAsset alloc] initWithAsset:asset isCompress:NO];
             NSString *filename = [photoAsset uploadNameWithLivePhotoEnabled:uploadLivePhotoEnabled useJpgForStaticPhoto:useJpg];
-            if (!filename.length) continue;
+            if (!filename.length) {
+                [self removeUploadPhoto:asset.localIdentifier forGeneration:generation];
+                continue;
+            }
             NSString *expectedFilename = filename;
             
             // Use actual server filename for case-insensitive overwrite on Linux
@@ -341,7 +362,7 @@
                 filename = actualFilename;
             }
             
-            NSString *path = [self.localUploadDir stringByAppendingPathComponent:filename];
+            NSString *path = [self stagingPathForFilename:filename generation:generation];
             SeafUploadFile *file = [[SeafUploadFile alloc] initWithPath:path];
             file.lastModified = asset.modificationDate;
             file.retryable = false;
@@ -362,7 +383,6 @@
             [file setCompletionBlock:^(SeafUploadFile *file, NSString *oid, NSError *error) {
                 [self autoSyncFileUploadComplete:file error:error];
             }];
-            [self saveUploadingFile:file withIdentifier:asset.localIdentifier];
             Debug("Add file %@ to upload list: %@ current %u", filename, dir.path, (unsigned)self.photosArray.count);
             [uploadFilesArray addObject:file];
         }
@@ -376,7 +396,7 @@
 
         NSSet<NSString *> *pendingIdentifiers;
         @synchronized(self) {
-            pendingIdentifiers = [NSSet setWithArray:self.photosArray];
+            pendingIdentifiers = [_photosSet copy] ?: [NSSet set];
         }
         NSIndexSet *completed = [uploadFilesArray indexesOfObjectsPassingTest:^BOOL(SeafUploadFile *file, NSUInteger idx, BOOL *stop) {
             return ![pendingIdentifiers containsObject:file.assetIdentifier];
@@ -419,13 +439,20 @@
             BOOL useJpg;
             @synchronized(self.scanStartLock) {
                 if (![self canEnqueuePhotoUploadsForGeneration:generation directory:dir]) return;
-                if (asset.mediaType == PHAssetMediaTypeVideo && !self.connection.isVideoSync) return;
+                if (asset.mediaType == PHAssetMediaTypeVideo && !self.connection.isVideoSync) {
+                    // Not uploaded, so it must not stay counted as waiting.
+                    [self removeUploadPhoto:localIdentifier forGeneration:generation];
+                    return;
+                }
                 uploadLivePhotoEnabled = self.connection.isUploadLivePhotoEnabled;
                 useJpg = self.connection.isUseJpgForStaticPhoto;
             }
             SeafPhotoAsset *photoAsset = [[SeafPhotoAsset alloc] initWithAsset:asset isCompress:NO];
             NSString *filename = [photoAsset uploadNameWithLivePhotoEnabled:uploadLivePhotoEnabled useJpgForStaticPhoto:useJpg];
-            if (!filename.length) return;
+            if (!filename.length) {
+                [self removeUploadPhoto:localIdentifier forGeneration:generation];
+                return;
+            }
             NSString *expectedFilename = filename;
             
             // Use actual server filename for case-insensitive overwrite on Linux
@@ -434,7 +461,7 @@
                 filename = actualFilename;
             }
             
-            NSString *path = [self.localUploadDir stringByAppendingPathComponent:filename];
+            NSString *path = [self stagingPathForFilename:filename generation:generation];
             SeafUploadFile *file = [[SeafUploadFile alloc] initWithPath:path];
             file.lastModified = asset.modificationDate;
             file.retryable = false;
@@ -455,7 +482,6 @@
             [file setCompletionBlock:^(SeafUploadFile *file, NSString *oid, NSError *error) {
                 [self autoSyncFileUploadComplete:file error:error];
             }];
-            [self saveUploadingFile:file withIdentifier:localIdentifier];
             Debug("Add file %@ to upload list: %@ current %u", filename, dir.path, (unsigned)self.photosArray.count);
             @synchronized(self.scanStartLock) {
                 if ([self canEnqueuePhotoUploadsForGeneration:generation directory:dir] &&
@@ -464,11 +490,7 @@
                 }
             }
         } else {
-            @synchronized(self) {
-                if (self->_scanGeneration == generation) {
-                    [self.photosArray removeObject:localIdentifier];
-                }
-            }
+            [self removeUploadPhoto:localIdentifier forGeneration:generation];
         }
     });
 }
@@ -477,6 +499,7 @@
     @synchronized(self) {
         if (!self.photosArray || self.photosArray.count == 0) return nil;
         NSString *localIdentifier = self.photosArray.firstObject;
+        [self.photosSet removeObject:localIdentifier];
         [self.photosArray removeObject:localIdentifier];
         Debug("Picked photo identifier: %@ remain: %u", localIdentifier, (unsigned)_photosArray.count);
         return localIdentifier;
@@ -500,9 +523,7 @@
         }
         
         [self setPhotoUploadedIdentifier:ufile.assetIdentifier];
-        @synchronized(self) {
-            [self.photosArray removeObject:ufile.assetIdentifier];
-        }
+        [self removeNeedUploadPhoto:ufile.assetIdentifier];
         @synchronized (self.photoFailures) {
             SeafRetryBackoffNoteSuccess(self.photoFailures, ufile.assetIdentifier);
         }
@@ -531,7 +552,7 @@
     // One step with the generation check: a pause / resume cannot slip in between
     // and have this scan clear the next one's candidates and tasks.
     NSPredicate *predicate;
-    NSSet<NSString *> *cachedPhotoIdentifiers = nil;
+    BOOL firstTimeSync = NO;
     @synchronized(self.scanStartLock) {
         predicate = [self buildAutoSyncPredicte];
         if (!predicate) return NO;
@@ -545,13 +566,23 @@
             _inCheckPhotos = true;
             _inCheckGeneration = generation;
             _photosArray = [[NSMutableArray alloc] init];
+            _photosSet = [[NSMutableSet alloc] init];
         }
 
         SeafAccountTaskQueue *accountQueue =[SeafDataTaskManager.sharedObject accountQueueForConnection:self.connection];
         [accountQueue cancelAutoSyncTasks];
-        if (!self.connection.isFirstTimeSync) {
-            cachedPhotoIdentifiers = [[SeafRealmManager shared] cachedPhotoIdentifiersForAccount:self.accountIdentifier];
-        }
+        firstTimeSync = self.connection.isFirstTimeSync;
+    }
+
+    if ([self currentScanGeneration] != generation) {
+        return NO;
+    }
+    NSSet<NSString *> *cachedPhotoIdentifiers = nil;
+    if (!firstTimeSync) {
+        cachedPhotoIdentifiers = [[SeafRealmManager shared] cachedPhotoIdentifiersForAccount:self.accountIdentifier];
+    }
+    if ([self currentScanGeneration] != generation) {
+        return NO;
     }
         
     PHFetchOptions *fetchOptions = [[PHFetchOptions alloc] init];
@@ -565,7 +596,7 @@
     self.fetchResult = fetch;
     
     Debug("filterOutNeedUploadPhotos: uploadLivePhotoEnabled=%d, isFirstTimeSync=%d",
-          self.connection.isUploadLivePhotoEnabled, self.connection.isFirstTimeSync);
+          self.connection.isUploadLivePhotoEnabled, firstTimeSync);
     
     [fetch enumerateObjectsUsingBlock:^(PHAsset *asset, NSUInteger idx, BOOL * _Nonnull stop) {
         if ([self currentScanGeneration] != generation) {
@@ -573,14 +604,13 @@
             return;
         }
         NSString *identifier = asset.localIdentifier;
-        BOOL firstTimeSync = self.connection.isFirstTimeSync;
         NSString *cacheKey = [self.accountIdentifier stringByAppendingString:identifier];
         if (!firstTimeSync && [cachedPhotoIdentifiers containsObject:cacheKey]) {
             return;
         }
 
         NSString *name = [SeafPhotoAsset nameForAsset:asset];
-        if (!name) {
+        if (!name.length) {
             return;
         }
         BOOL isUploading = [self isPhotoUploadingWithIdentifier:identifier];
@@ -638,16 +668,9 @@
 }
 
 - (BOOL)isPhotoUploadingWithIdentifier:(NSString *)identifier {
+    if (!identifier) return NO;
     @synchronized(self) {
-        return [self.photosArray containsObject:identifier];
-    }
-}
-
-- (void)clearUploadingVideos {
-    SeafAccountTaskQueue *accountQueue = [SeafDataTaskManager.sharedObject accountQueueForConnection:self.connection];
-    [accountQueue cancelAutoSyncVideoTasks];
-    @synchronized(self) {
-        [self removeVideosFromArray:_photosArray];
+        return [self.photosSet containsObject:identifier];
     }
 }
 
@@ -662,38 +685,35 @@
 }
 
 - (void)addUploadPhoto:(NSString *)localIdentifier {
+    if (!localIdentifier) return;
     @synchronized(self) {
         // Two overlapping scans could both pass IsPhotoUploading before either adds.
-        if (![self.photosArray containsObject:localIdentifier]) {
-            [self.photosArray addObject:localIdentifier];
+        if (!_photosArray) _photosArray = [[NSMutableArray alloc] init];
+        if (!_photosSet) _photosSet = [[NSMutableSet alloc] init];
+        if (![_photosSet containsObject:localIdentifier]) {
+            [_photosSet addObject:localIdentifier];
+            [_photosArray addObject:localIdentifier];
         }
     }
 }
 
 - (void)removeNeedUploadPhoto:(NSString *)localIdentifier {
+    if (!localIdentifier) return;
     @synchronized(self) {
-        [self.photosArray removeObject:localIdentifier];
-    }
-}
-
-- (void)saveUploadingFile:(SeafUploadFile *)file withIdentifier:(NSString *)identifier {
-    if (identifier) {
-        @synchronized (self) {
-            NSTimeInterval cur = [[NSDate date] timeIntervalSince1970];
+        if ([_photosSet containsObject:localIdentifier]) {
+            [_photosSet removeObject:localIdentifier];
+            [_photosArray removeObject:localIdentifier];
         }
     }
 }
 
-- (void)removeVideosFromArray:(NSMutableArray *)arr {
-    if (arr.count == 0)
-        return;
+- (void)removeUploadPhoto:(NSString *)localIdentifier forGeneration:(NSUInteger)generation {
+    if (!localIdentifier) return;
     @synchronized(self) {
-        NSMutableArray *videos = [[NSMutableArray alloc] init];
-        for (NSURL *url in arr) {
-            if ([Utils isVideoExt:url.pathExtension])
-                [videos addObject:url];
+        if (_scanGeneration == generation && [_photosSet containsObject:localIdentifier]) {
+            [_photosSet removeObject:localIdentifier];
+            [_photosArray removeObject:localIdentifier];
         }
-        [arr removeObjectsInArray:videos];
     }
 }
 
@@ -703,6 +723,7 @@
         @synchronized(self) {
             _scanGeneration += 1;
             _photosArray = [[NSMutableArray alloc] init];
+            _photosSet = [[NSMutableSet alloc] init];
         }
         [[SeafRealmManager shared] clearAllCachedPhotosInAccount:self.accountIdentifier];
     }
@@ -712,8 +733,8 @@
 - (void)resetUploadingArray {
     @synchronized(self.scanStartLock) { @synchronized(self) {
         _scanGeneration += 1;
-        self.photosArray = nil;
-        self.photosArray = [[NSMutableArray alloc] init];
+        _photosArray = [[NSMutableArray alloc] init];
+        _photosSet = [[NSMutableSet alloc] init];
     } }
 }
 
@@ -786,10 +807,13 @@
         Debug("Asset no longer exists: %@", localIdentifier);
         return;
     }
+    if (asset.mediaType == PHAssetMediaTypeVideo && !self.connection.isVideoSync) {
+        return;
+    }
     
     // Create SeafPhotoAsset with fresh detection (video resource should be ready now)
     SeafPhotoAsset *photoAsset = [[SeafPhotoAsset alloc] initWithAsset:asset isCompress:NO];
-    if (photoAsset.name != nil) {
+    if (photoAsset.name.length > 0) {
         // Check if not already uploaded or uploading
         if (![self IsPhotoUploaded:photoAsset] && ![self isPhotoUploadingWithIdentifier:localIdentifier]) {
             if ([self addUploadPhoto:photoAsset.localIdentifier forGeneration:generation]) {
@@ -819,6 +843,7 @@
     @synchronized(self) {
         if (_photosArray != photosArray) {
             _photosArray = photosArray;
+            _photosSet = photosArray ? [NSMutableSet setWithArray:photosArray] : nil;
         }
     }
 }

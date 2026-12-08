@@ -100,9 +100,4 @@
  */
 - (void)resetUploadedPhotos;
 
-/**
- Clears the list of uploading videos.
- */
-- (void)clearUploadingVideos;
-
 @end

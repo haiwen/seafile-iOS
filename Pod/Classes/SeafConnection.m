@@ -525,11 +525,11 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 {
     if (self.photoBackupPaused == photoBackupPaused) return;
     [SeafStorage.sharedObject setObject:@(photoBackupPaused) forKey:[self photoBackupPausedKey]];
-    if (photoBackupPaused) {
-        [self.photoBackup invalidateUploadPreparation];
-    }
-    // Apply each transition even when a quick resume already changed the preference.
+    // Apply each transition off the main thread so scanStartLock never stalls UI switches.
     dispatch_async([SeafConnection autoSyncQueue], ^{
+        if (photoBackupPaused) {
+            [self.photoBackup invalidateUploadPreparation];
+        }
         [self checkAutoSyncWithPausedState:photoBackupPaused];
     });
 }
@@ -561,14 +561,14 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
 - (void)updatePhotoBackupSetting:(NSNumber *)value forKey:(NSString *)key
 {
+    [self setAttribute:value forKey:key];
     SeafPhotoBackupTool *backup = self.photoBackup;
     if (!backup) {
-        [self setAttribute:value forKey:key];
         return;
     }
-    [backup restartUploadPreparationAfterSettingsChange:^{
-        [self setAttribute:value forKey:key];
-    }];
+    dispatch_async([SeafConnection autoSyncQueue], ^{
+        [backup restartUploadPreparationAfterSettingsChange:^{}];
+    });
 }
 
 - (void)setWifiOnly:(BOOL)wifiOnly
@@ -1606,6 +1606,9 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
 
 - (void)updateUploadDir:(SeafDir *)dir
 {
+    if (!_inAutoSync || self.photoBackupPaused) {
+        return;
+    }
     // Stopping the backup (pause, or auto sync turned off) resets the backup tool's
     // syncDir but not ours, so comparing only against _syncDir would skip the
     // assignment on resume and pickPhotosForUpload would bail out on a nil dir.
@@ -1717,22 +1720,23 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
 {
     if (!self.authorized) return;
 
-    if (!paused && self.isAutoSync && ![Utils isPhotoLibraryAccessible:[Utils photoLibraryAuthorizationStatus]]) {
+    BOOL effectivePaused = paused || self.photoBackupPaused;
+    if (!effectivePaused && self.isAutoSync && ![Utils isPhotoLibraryAccessible:[Utils photoLibraryAuthorizationStatus]]) {
         self.autoSync = false;
         return;
     }
 
-    BOOL value = self.isAutoSync && (self.autoSyncRepo != nil) && !paused;
+    BOOL value = self.isAutoSync && (self.autoSyncRepo != nil) && !effectivePaused;
 
     if (_inAutoSync != value) {
         if (value) {
             Debug("Start auto sync for server %@", _address);
             [self.photoBackup prepareForBackup];
         } else {
-            Debug("Stop auto Sync for server %@, paused: %d", _address, paused);
+            Debug("Stop auto Sync for server %@, paused: %d", _address, effectivePaused);
             [self.photoBackup resetAll];
             // Manual uploads stage their files under the same directory; a pause must not touch them.
-            if (!paused) {
+            if (!effectivePaused || !self.isAutoSync) {
                 [self clearUploadCache];
             }
         }

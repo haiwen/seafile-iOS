@@ -268,11 +268,13 @@ static NSComparator seafSortByMtime = ^(id a, id b) {
 
 - (void)unload
 {
-    self.ooid = nil;
-    _items = nil;
-    _allItems = nil;
-    _uploadItems = nil;
-    self.state = SEAF_DENTRY_INIT;
+    @synchronized(self) {
+        self.ooid = nil;
+        _items = nil;
+        _allItems = nil;
+        _uploadItems = nil;
+        self.state = SEAF_DENTRY_INIT;
+    }
 }
 
 static BOOL SeafFPResponseHasListing(id JSON);
@@ -545,25 +547,27 @@ static BOOL SeafFPResponseHasListing(id JSON)
 
 - (void)updateItems:(NSMutableArray *)items
 {
-    int i = 0;
-    if (!_items)
-        _items = items;
-    else {
-        NSMutableDictionary *dict = [[NSMutableDictionary alloc] init];
-        for (SeafBase *obj in _items) {
-            [dict setObject:obj forKey:[obj key]];
-        }
-        for (i = 0; i < [items count]; ++i) {
-            SeafBase *obj = (SeafBase*)[items objectAtIndex:i];
-            SeafBase *oldObj = [dict objectForKey:[obj key]];
-            if (oldObj && [obj class] == [oldObj class]) {
-                [oldObj updateWithEntry:obj];
-                [items replaceObjectAtIndex:i withObject:oldObj];
+    @synchronized(self) {
+        int i = 0;
+        if (!_items)
+            _items = items;
+        else {
+            NSMutableDictionary *dict = [[NSMutableDictionary alloc] init];
+            for (SeafBase *obj in _items) {
+                [dict setObject:obj forKey:[obj key]];
             }
+            for (i = 0; i < [items count]; ++i) {
+                SeafBase *obj = (SeafBase*)[items objectAtIndex:i];
+                SeafBase *oldObj = [dict objectForKey:[obj key]];
+                if (oldObj && [obj class] == [oldObj class]) {
+                    [oldObj updateWithEntry:obj];
+                    [items replaceObjectAtIndex:i withObject:oldObj];
+                }
+            }
+            _items = items;
         }
-        _items = items;
+        _allItems = nil;
     }
-    _allItems = nil;
 }
 
 - (void)updateWithEntry:(SeafBase *)entry
@@ -644,9 +648,11 @@ static BOOL SeafFPResponseHasListing(id JSON)
 
 - (void)clearCache
 {
-    self.state = SEAF_DENTRY_INIT;
-    _items = nil;
-    _allItems = nil;
+    @synchronized(self) {
+        self.state = SEAF_DENTRY_INIT;
+        _items = nil;
+        _allItems = nil;
+    }
     [self.connection removeKey:self.cacheKey entityName:ENTITY_DIRECTORY];
 }
 

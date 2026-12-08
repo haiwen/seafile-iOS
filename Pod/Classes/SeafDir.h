@@ -11,7 +11,7 @@
 @class SeafUploadFile;
 @class SeafFile;
 
-typedef NSString * _Nullable (^SeafDirNameLookup)(NSString *name);
+typedef NSString * _Nullable (^SeafDirNameLookup)(NSString * _Nonnull name);
 
 /**
  * @class SeafDir
@@ -130,7 +130,7 @@ typedef NSString * _Nullable (^SeafDirNameLookup)(NSString *name);
 - (NSString * _Nullable)actualNameForCaseInsensitiveMatch:(NSString *)name;
 
 /// Builds a lookup against the current listing for callers matching a batch of names.
-- (SeafDirNameLookup)caseInsensitiveNameLookup;
+- (SeafDirNameLookup _Nonnull)caseInsensitiveNameLookup;
 
 /**
  * Retrieves the array of subdirectories within this directory.
