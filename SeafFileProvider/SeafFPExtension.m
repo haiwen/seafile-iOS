@@ -280,6 +280,22 @@ static BOOL SeafFPRequestNeverReachedServer(NSError *error)
     });
 }
 
+/// Issue #562: Face ID / Touch ID blocks this account unless the user allowed
+/// Files access. Reads the persisted state: this process keeps the
+/// SeafConnection it built at launch, so its in-memory touchIdEnabled may be
+/// stale, and the app keeps a Face ID account's domain once Files access is
+/// allowed.
+- (BOOL)isBlockedByTouchId
+{
+    SeafConnection *conn = self.connection;
+    // Same keys as SeafConnection touchIdEnabledKey and settingsStorageKey.
+    id stored = [SeafStorage.sharedObject objectForKey:[conn.accountIdentifier stringByAppendingString:@"/touchIdEnabled"]];
+    id settings = [SeafStorage.sharedObject objectForKey:[conn.accountIdentifier stringByAppendingString:@"/settings"]];
+    // Unreadable settings fall back to the launch snapshot, never to "unblocked".
+    BOOL touchId = [SeafFPIdentifier touchIdEnabledWithStoredValue:stored settings:settings fallback:conn.touchIdEnabled];
+    return [SeafFPIdentifier isFilesAccessBlockedWithTouchId:touchId allowFilesApp:conn.allowFilesAppWithTouchId];
+}
+
 /// What every request needs before it may even look at local state: an
 /// account, no Touch ID lock, and an open store. Answering NoSuchItem (or
 /// "already deleted") for a closed store would make the system discard its
@@ -290,7 +306,7 @@ static BOOL SeafFPRequestNeverReachedServer(NSError *error)
     if (!self.connection) {
         return [SeafFPErrors noAccount];
     }
-    if (self.connection.touchIdEnabled) {
+    if ([self isBlockedByTouchId]) {
         // The app removes the domain; until that succeeds, serve nothing.
         return [SeafFPErrors touchIdEnabled];
     }

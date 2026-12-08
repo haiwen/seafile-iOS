@@ -42,6 +42,22 @@ typedef NS_ENUM(NSInteger, SeafFPIdentifierKind) {
 + (NSString *)domainIdentifierForAddress:(nullable NSString *)address username:(nullable NSString *)username;
 + (BOOL)isSeafileDomainIdentifier:(nullable NSString *)identifier;
 
+/// Issue #562: whether Face ID / Touch ID keeps an account out of the Files app.
+/// It does unless the user allowed Files access for that account. Shared by the
+/// main app (domain manager), the File Provider extension and StoreTest.
++ (BOOL)isFilesAccessBlockedWithTouchId:(BOOL)touchIdEnabled allowFilesApp:(BOOL)allowFilesApp;
+
+/// touchIdEnabled from a persisted account settings dictionary, read the way
+/// SeafConnection reads it (getAttribute: + booleanValue:false, SeafBase.m).
+/// Returns `fallback` when `settings` is not a dictionary (unreadable or missing).
++ (BOOL)touchIdEnabledInSettings:(nullable id)settings fallback:(BOOL)fallback;
+
+/// touchIdEnabled as the File Provider extension must see it: the account's own
+/// touchIdEnabled key (`stored`) once the app has written it, otherwise the copy
+/// in the persisted settings dictionary (touchIdEnabledInSettings:fallback:).
+/// Mirrors SeafConnection touchIdEnabled, which falls back to its in-memory settings.
++ (BOOL)touchIdEnabledWithStoredValue:(nullable id)stored settings:(nullable id)settings fallback:(BOOL)fallback;
+
 + (NSString *)sha1Hex:(NSString *)string;
 
 /// UTF-8 of `string` as an NSFileProviderItemVersion component. Components
