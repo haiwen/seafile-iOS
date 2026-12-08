@@ -428,6 +428,12 @@
     if (error) {
         Warning("Failed to remove file %@: %@", self.model.lpath, error);
     }
+    if (self.uploadFileAutoSync) {
+        NSString *parentDir = [self.model.lpath stringByDeletingLastPathComponent];
+        if ([[parentDir lastPathComponent] hasPrefix:@"backup-"]) {
+            [Utils removeDirIfEmpty:parentDir];
+        }
+    }
 }
 
 - (void)cancel {

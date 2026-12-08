@@ -107,8 +107,13 @@
 }
 
 + (NSString *)nameFormat:(NSString *)name creationDate:(NSDate *)date {
-    NSDateFormatter *dateFormatter = [[NSDateFormatter alloc] init];
-    [dateFormatter setDateFormat:@"yyyyMMdd_HHmmss"];
+    NSMutableDictionary *threadDict = [NSThread currentThread].threadDictionary;
+    NSDateFormatter *dateFormatter = threadDict[@"SeafPhotoAsset.nameDateFormatter"];
+    if (!dateFormatter) {
+        dateFormatter = [[NSDateFormatter alloc] init];
+        [dateFormatter setDateFormat:@"yyyyMMdd_HHmmss"];
+        threadDict[@"SeafPhotoAsset.nameDateFormatter"] = dateFormatter;
+    }
     if (date == nil) {
         date = [NSDate date];
     }

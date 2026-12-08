@@ -40,6 +40,9 @@
 static const CGFloat kSettingsCellContentInset = 16.0;
 static const CGFloat kSettingsCellHorizontalSpacing = 12.0;
 static const CGFloat kSettingsHeaderFontSize = 14.0;
+static const CGFloat kSettingsInfoButtonWidth = 32.0;
+static const CGFloat kSettingsInfoButtonGap = 2.0;
+static const NSInteger kSettingsInfoButtonTag = 889;
 
 enum {
     SECTION_ACCOUNT = 0,
@@ -60,7 +63,6 @@ enum CAMERA_CELL{
     CELL_CAMERA_BACKGROUND,
     CELL_CAMERA_HEIC,
     CELL_CAMERA_USEJPG,
-    CELL_CAMERA_FORMAT_HELP,
     CELL_CAMERA_DESTINATION,
     /// Programmatic row; visible only when photo access is Limited.
     CELL_CAMERA_MANAGE_PHOTOS,
@@ -452,6 +454,7 @@ enum {
     NSDictionary *infoDictionary = [[NSBundle mainBundle] infoDictionary];
     _version = [infoDictionary objectForKey:@"CFBundleShortVersionString"];
     _versionCell.detailTextLabel.text = _version;
+    [self installSettingsSwitchConstraintsIfNeeded];
     [self configureView];
 
     SeafDataTaskManager.sharedObject.finishBlock = ^(id<SeafTask>  _Nonnull task) {
@@ -701,11 +704,6 @@ enum {
     return indexPath.section == SECTION_DISPLAY && indexPath.row == 0;
 }
 
-- (BOOL)isCameraFormatHelpIndexPath:(NSIndexPath *)indexPath
-{
-    return indexPath.section == SECTION_CAMERA && indexPath.row == CELL_CAMERA_FORMAT_HELP;
-}
-
 - (BOOL)shouldShowManageSelectedPhotosRow
 {
     return [Utils photoLibraryAuthorizationStatus] == PHAuthorizationStatusLimited;
@@ -749,12 +747,8 @@ enum {
 
 - (NSIndexPath *)storyboardIndexPathForIndexPath:(NSIndexPath *)indexPath {
     NSInteger sbSection = [self storyboardSectionForSection:indexPath.section];
-    NSInteger sbRow = indexPath.row;
-    if (indexPath.section == SECTION_CAMERA && sbRow > CELL_CAMERA_FORMAT_HELP) {
-        sbRow -= 1;
-    }
-    if (sbSection != indexPath.section || sbRow != indexPath.row) {
-        return [NSIndexPath indexPathForRow:sbRow inSection:sbSection];
+    if (sbSection != indexPath.section) {
+        return [NSIndexPath indexPathForRow:indexPath.row inSection:sbSection];
     }
     return indexPath;
 }
@@ -773,10 +767,9 @@ enum {
     }
     NSInteger count = [super tableView:tableView numberOfRowsInSection:[self storyboardSectionForSection:section]];
     if (section == SECTION_CAMERA) {
-        NSAssert(count == CELL_CAMERA_MANAGE_PHOTOS - 1,
-                 @"Camera storyboard has %ld rows, expected %ld",
-                 (long)count, (long)CELL_CAMERA_MANAGE_PHOTOS - 1);
-        count += 1; // Format help is a programmatic row between JPG and the destination.
+        NSAssert(count == CELL_CAMERA_MANAGE_PHOTOS,
+                 @"Camera storyboard has %ld rows, expected %ld; update CELL_CAMERA_MANAGE_PHOTOS",
+                 (long)count, (long)CELL_CAMERA_MANAGE_PHOTOS);
         if ([self shouldShowManageSelectedPhotosRow]) {
             count += 1;
         }
@@ -792,8 +785,6 @@ enum {
     UITableViewCell *cell;
     if ([self isAppearanceIndexPath:indexPath]) {
         cell = [self appearanceCell];
-    } else if ([self isCameraFormatHelpIndexPath:indexPath]) {
-        cell = [self cameraFormatHelpCell];
     } else if ([self isManageSelectedPhotosIndexPath:indexPath]) {
         cell = [self manageSelectedPhotosCell];
     } else if ([self isBackupControlIndexPath:indexPath]) {
@@ -803,10 +794,6 @@ enum {
     }
     [self configureSettingsAccessoryForCell:cell atIndexPath:indexPath];
     [self configureFontsForCell:cell];
-    if ([self isCameraFormatHelpIndexPath:indexPath]) {
-        cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-        cell.textLabel.adjustsFontForContentSizeCategory = YES;
-    }
     return cell;
 }
 
@@ -906,12 +893,15 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
 
 - (CGFloat)heightForSettingsCell:(UITableViewCell *)cell width:(CGFloat)width
 {
+    [self installSettingsSwitchConstraintsIfNeeded];
     CGFloat available = MAX(1, width - 2 * (CELL_PADDING_HORIZONTAL + kSettingsCellContentInset));
     CGFloat accessoryWidth = cell.accessoryView.bounds.size.width;
     if (accessoryWidth > 0) available = MAX(1, available - accessoryWidth - kSettingsCellHorizontalSpacing);
     for (UIView *view in cell.contentView.subviews) {
         if ([view isKindOfClass:UISwitch.class]) {
             available = MAX(1, available - view.bounds.size.width - kSettingsCellHorizontalSpacing);
+        } else if (view.tag == kSettingsInfoButtonTag) {
+            available = MAX(1, available - kSettingsInfoButtonWidth - kSettingsInfoButtonGap);
         }
     }
     UILabel *title = cell.textLabel;
@@ -935,8 +925,7 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
 
 - (NSInteger)tableView:(UITableView *)tableView indentationLevelForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if ([self isAppearanceIndexPath:indexPath] || [self isCameraFormatHelpIndexPath:indexPath]
-        || [self isManageSelectedPhotosIndexPath:indexPath]
+    if ([self isAppearanceIndexPath:indexPath] || [self isManageSelectedPhotosIndexPath:indexPath]
         || [self isBackupControlIndexPath:indexPath]) {
         return 1;
     }
@@ -956,17 +945,6 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
     [segmented addTarget:self action:@selector(appearanceSegmentedChanged:) forControlEvents:UIControlEventValueChanged];
     [segmented sizeToFit];
     cell.accessoryView = segmented;
-    return cell;
-}
-
-- (UITableViewCell *)cameraFormatHelpCell
-{
-    UITableViewCell *cell = [[SeafSettingsCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    cell.textLabel.text = NSLocalizedStringWithDefaultValue(
-        @"CameraUploadFormatHelp", nil, NSBundle.mainBundle,
-        @"With JPG enabled, HEIC and HEIF still photos are uploaded as JPG. With Live Photo upload enabled, Live Photos retain their video in HEIC.",
-        @"Explanation below the camera upload format switches");
-    cell.textLabel.textColor = [SeafTheme secondaryText];
     return cell;
 }
 
@@ -1141,6 +1119,61 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
     [NSLayoutConstraint activateConstraints:constraints];
 }
 
+/// An "i" right after the label of a format switch; it explains the switch on demand
+/// instead of a help row that is always on screen.
+- (void)addInfoButtonAfterLabel:(UILabel *)label toggle:(UISwitch *)toggle action:(SEL)action
+{
+    UIView *content = toggle.superview;
+    if (!label || !content || label.superview != content) return;
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setImage:[UIImage systemImageNamed:@"info.circle"] forState:UIControlStateNormal];
+    button.tintColor = [SeafTheme secondaryText];
+    button.tag = kSettingsInfoButtonTag;
+    NSString *about = NSLocalizedString(@"About", @"Seafile");
+    button.accessibilityLabel = label.text.length > 0 ? [NSString stringWithFormat:@"%@, %@", about, label.text] : about;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [button setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [button setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [content addSubview:button];
+    [NSLayoutConstraint activateConstraints:@[
+        [button.leadingAnchor constraintEqualToAnchor:label.trailingAnchor constant:kSettingsInfoButtonGap],
+        [button.centerYAnchor constraintEqualToAnchor:label.centerYAnchor],
+        [button.trailingAnchor constraintLessThanOrEqualToAnchor:toggle.leadingAnchor constant:-kSettingsCellHorizontalSpacing],
+        [button.widthAnchor constraintEqualToConstant:kSettingsInfoButtonWidth],
+        [button.heightAnchor constraintEqualToConstant:44],
+    ]];
+}
+
+- (void)showLivePhotoUploadHelp
+{
+    [self showSettingHelpWithTitle:_enableHeicLabel.text
+                           message:NSLocalizedStringWithDefaultValue(
+        @"CameraUploadLivePhotoHelp", nil, NSBundle.mainBundle,
+        @"When on, Live Photos are uploaded as HEIC files that include the video. When off, only the still photo is uploaded.\n\nChanges apply to photos backed up from now on. Photos already uploaded are not uploaded again.",
+        @"Explanation of the Upload Live Photo switch in camera upload settings")];
+}
+
+- (void)showJpgFormatHelp
+{
+    [self showSettingHelpWithTitle:_useJpgLabel.text
+                           message:NSLocalizedStringWithDefaultValue(
+        @"CameraUploadFormatHelp", nil, NSBundle.mainBundle,
+        @"When on, HEIC and HEIF photos are converted to JPG before upload. With “Upload Live Photo” on, Live Photos are still uploaded as HEIC.\n\nChanges apply to photos backed up from now on. Photos already uploaded are not uploaded again.",
+        @"Explanation of the Use JPG Format switch in camera upload settings")];
+}
+
+- (void)showSettingHelpWithTitle:(NSString *)title message:(NSString *)message
+{
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"OK", @"Seafile")
+                                              style:UIAlertActionStyleDefault
+                                            handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)installSettingsSwitchConstraintsIfNeeded
 {
     if (self.settingsSwitchConstraintsInstalled) return;
@@ -1152,6 +1185,8 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
     [self pinSwitch:_backgroundSyncSwitch label:_backgroundSyncLable];
     [self pinSwitch:_enableUploadHeic label:_enableHeicLabel];
     [self pinSwitch:_useJpgSwitch label:_useJpgLabel];
+    [self addInfoButtonAfterLabel:_enableHeicLabel toggle:_enableUploadHeic action:@selector(showLivePhotoUploadHelp)];
+    [self addInfoButtonAfterLabel:_useJpgLabel toggle:_useJpgSwitch action:@selector(showJpgFormatHelp)];
     [self pinSwitch:_wikiSwitch label:_wikiSwitchLabel];
     [self pinSwitch:_autoClearPasswdSwitch label:_autoClearPasswdLabel];
     [self pinSwitch:_localDecrySwitch label:_localDecryLabel];
@@ -1229,8 +1264,7 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
     [cell insertSubview:cardBackgroundView belowSubview:cell.contentView];
 
     // Add separator line for all cells except the last one in each section
-    BOOL followedByFormatHelp = indexPath.section == SECTION_CAMERA && indexPath.row == CELL_CAMERA_USEJPG;
-    if (!isLastCell && !followedByFormatHelp) {
+    if (!isLastCell) {
         UIView *separatorView = [[UIView alloc] init];
         separatorView.tag = 888;
         separatorView.backgroundColor = [SeafTheme separator];
@@ -1242,11 +1276,6 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
 
     // Manage Separators - hide default separators
     cell.separatorInset = UIEdgeInsetsMake(0, 0, 0, cell.bounds.size.width);
-}
-
-- (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath
-{
-    return [self isCameraFormatHelpIndexPath:indexPath] ? nil : indexPath;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
