@@ -1,0 +1,423 @@
+//
+//  SeafAnimatedImagePlayerTests.m
+//  seafileLayoutTests
+//
+//  Unit tests for Issue #570 (GIF/APNG animated image probing, scaling, playback, and lifecycle).
+//
+
+#import <XCTest/XCTest.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "../seafile/SeafAnimatedImagePlayer.h"
+
+// Narrow declarations keep this app-hosted test independent of Pod headers.
+@interface SeafPhotoContentViewController : UIViewController
+@property (nonatomic, strong, nullable) SeafAnimatedImagePlayer *animatedImagePlayer;
+- (void)didBecomeCurrentVisiblePage;
+- (void)didResignCurrentVisiblePage;
+- (void)prepareForReuse;
+- (void)configureAnimatedPlayerWithFileURL:(nullable NSURL *)fileURL
+                                      data:(nullable NSData *)data
+                                  metadata:(SeafAnimatedImageMetadata *)metadata
+                          coverDisplaySize:(CGSize)coverDisplaySize;
+- (void)handleAppDidEnterBackground:(NSNotification *)notification;
+- (void)handleAppWillEnterForeground:(NSNotification *)notification;
+@end
+
+@interface SeafAnimatedImagePlayerTests : XCTestCase
+@property (nonatomic, strong) NSString *tempDir;
+@end
+
+@implementation SeafAnimatedImagePlayerTests
+
+- (void)setUp {
+    [super setUp];
+    [SeafAnimatedImagePlayer setAutoPlayEnabledOverride:@(YES)];
+    self.tempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+    [[NSFileManager defaultManager] createDirectoryAtPath:self.tempDir withIntermediateDirectories:YES attributes:nil error:nil];
+}
+
+- (void)tearDown {
+    [SeafAnimatedImagePlayer setAutoPlayEnabledOverride:nil];
+    if (self.tempDir) {
+        [[NSFileManager defaultManager] removeItemAtPath:self.tempDir error:nil];
+    }
+    [super tearDown];
+}
+
+#pragma mark - Fixture Helpers
+
+- (CGImageRef)createSolidCGImageWithSize:(CGSize)size color:(UIColor *)color hasAlpha:(BOOL)hasAlpha CF_RETURNS_RETAINED {
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = !hasAlpha;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:fmt];
+    UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull context) {
+        if (hasAlpha) {
+            [[UIColor clearColor] setFill];
+            CGContextClearRect(context.CGContext, CGRectMake(0, 0, size.width, size.height));
+            [color setFill];
+            CGContextFillRect(context.CGContext, CGRectMake(2, 2, size.width - 4, size.height - 4));
+        } else {
+            [color setFill];
+            CGContextFillRect(context.CGContext, CGRectMake(0, 0, size.width, size.height));
+        }
+    }];
+    return CGImageRetain(img.CGImage);
+}
+
+- (NSData *)createGIFDataWithFrameCount:(NSUInteger)frameCount
+                              loopCount:(NSUInteger)loopCount
+                                   size:(CGSize)size
+                             frameDelay:(NSTimeInterval)delay
+                               hasAlpha:(BOOL)hasAlpha {
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
+                                                                  (__bridge CFStringRef)UTTypeGIF.identifier,
+                                                                  frameCount,
+                                                                  NULL);
+    NSDictionary *fileProps = @{
+        (id)kCGImagePropertyGIFDictionary: @{
+            (id)kCGImagePropertyGIFLoopCount: @(loopCount)
+        }
+    };
+    CGImageDestinationSetProperties(dest, (__bridge CFDictionaryRef)fileProps);
+
+    NSArray<UIColor *> *colors = @[UIColor.redColor, UIColor.greenColor, UIColor.blueColor, UIColor.orangeColor];
+    NSDictionary *frameProps = @{
+        (id)kCGImagePropertyGIFDictionary: @{
+            (id)kCGImagePropertyGIFDelayTime: @(delay),
+            (id)kCGImagePropertyGIFUnclampedDelayTime: @(delay)
+        }
+    };
+
+    for (NSUInteger i = 0; i < frameCount; i++) {
+        CGImageRef cgImg = [self createSolidCGImageWithSize:size color:colors[i % colors.count] hasAlpha:hasAlpha];
+        CGImageDestinationAddImage(dest, cgImg, (__bridge CFDictionaryRef)frameProps);
+        CGImageRelease(cgImg);
+    }
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    XCTAssertTrue(ok);
+    return data;
+}
+
+- (NSData *)createAPNGDataWithFrameCount:(NSUInteger)frameCount size:(CGSize)size loopCount:(NSUInteger)loopCount {
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
+                                                                  (__bridge CFStringRef)UTTypePNG.identifier,
+                                                                  frameCount,
+                                                                  NULL);
+    NSDictionary *fileProps = @{
+        (id)kCGImagePropertyPNGDictionary: @{
+            (id)kCGImagePropertyAPNGLoopCount: @(loopCount)
+        }
+    };
+    CGImageDestinationSetProperties(dest, (__bridge CFDictionaryRef)fileProps);
+
+    NSArray<UIColor *> *colors = @[UIColor.cyanColor, UIColor.magentaColor, UIColor.yellowColor];
+    NSDictionary *frameProps = @{
+        (id)kCGImagePropertyPNGDictionary: @{
+            (id)kCGImagePropertyAPNGDelayTime: @(0.05)
+        }
+    };
+    for (NSUInteger i = 0; i < frameCount; i++) {
+        CGImageRef cgImg = [self createSolidCGImageWithSize:size color:colors[i % colors.count] hasAlpha:YES];
+        CGImageDestinationAddImage(dest, cgImg, (__bridge CFDictionaryRef)frameProps);
+        CGImageRelease(cgImg);
+    }
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    XCTAssertTrue(ok);
+    return data;
+}
+
+- (NSData *)createJPEGDataWithSize:(CGSize)size {
+    CGImageRef cgImg = [self createSolidCGImageWithSize:size color:UIColor.purpleColor hasAlpha:NO];
+    UIImage *img = [UIImage imageWithCGImage:cgImg];
+    CGImageRelease(cgImg);
+    return UIImageJPEGRepresentation(img, 0.9);
+}
+
+#pragma mark - Probing Tests
+
+- (void)testProbeMultiFrameGIF_InfiniteAndFiniteLoopCount {
+    NSData *infData = [self createGIFDataWithFrameCount:3 loopCount:0 size:CGSizeMake(40, 30) frameDelay:0.04 hasAlpha:NO];
+    NSString *infPath = [self.tempDir stringByAppendingPathComponent:@"ooid_inf"];
+    [infData writeToFile:infPath atomically:YES];
+
+    XCTestExpectation *exp1 = [self expectationWithDescription:@"probe infinite gif"];
+    [SeafAnimatedImagePlayer probeAnimatableAtURL:[NSURL fileURLWithPath:infPath]
+                                         fileName:@"sample.GIF"
+                                 coverDisplaySize:CGSizeMake(40, 30)
+                                       completion:^(SeafAnimatedImageMetadata * _Nullable metadata) {
+        XCTAssertNotNil(metadata);
+        XCTAssertEqual(metadata.frameCount, (size_t)3);
+        XCTAssertEqual(metadata.loopCount, (NSUInteger)0);
+        XCTAssertEqual(metadata.pixelSize.width, 40.0);
+        XCTAssertEqual(metadata.pixelSize.height, 30.0);
+        [exp1 fulfill];
+    }];
+
+    NSData *onceData = [self createGIFDataWithFrameCount:3 loopCount:1 size:CGSizeMake(40, 30) frameDelay:0.04 hasAlpha:YES];
+    NSString *oncePath = [self.tempDir stringByAppendingPathComponent:@"ooid_once"];
+    [onceData writeToFile:oncePath atomically:YES];
+
+    XCTestExpectation *exp2 = [self expectationWithDescription:@"probe finite loop gif with alpha"];
+    [SeafAnimatedImagePlayer probeAnimatableAtURL:[NSURL fileURLWithPath:oncePath]
+                                         fileName:@"transparent.gif"
+                                 coverDisplaySize:CGSizeMake(20, 15)
+                                       completion:^(SeafAnimatedImageMetadata * _Nullable metadata) {
+        XCTAssertNotNil(metadata);
+        XCTAssertEqual(metadata.frameCount, (size_t)3);
+        XCTAssertEqual(metadata.loopCount, (NSUInteger)1);
+        XCTAssertTrue(metadata.hasAlpha);
+        XCTAssertNotNil(metadata.alphaCoverImage);
+        XCTAssertEqualWithAccuracy(metadata.alphaCoverImage.size.width, 20.0, 0.1);
+        XCTAssertEqualWithAccuracy(metadata.alphaCoverImage.size.height, 15.0, 0.1);
+        [exp2 fulfill];
+    }];
+
+    [self waitForExpectations:@[exp1, exp2] timeout:5.0];
+}
+
+- (void)testProbeAPNG_Succeeds {
+    NSData *apngData = [self createAPNGDataWithFrameCount:3 size:CGSizeMake(32, 32) loopCount:0];
+    XCTestExpectation *exp = [self expectationWithDescription:@"probe apng"];
+    [SeafAnimatedImagePlayer probeAnimatableWithData:apngData
+                                            fileName:@"anim.png"
+                                    coverDisplaySize:CGSizeMake(32, 32)
+                                          completion:^(SeafAnimatedImageMetadata * _Nullable metadata) {
+        XCTAssertNotNil(metadata);
+        XCTAssertEqual(metadata.frameCount, (size_t)3);
+        XCTAssertEqual(metadata.loopCount, (NSUInteger)0);
+        [exp fulfill];
+    }];
+    [self waitForExpectations:@[exp] timeout:5.0];
+}
+
+- (void)testProbeRejectsSingleFrameGIF_FakeGIF_AndCorruptData {
+    NSData *singleData = [self createGIFDataWithFrameCount:1 loopCount:0 size:CGSizeMake(20, 20) frameDelay:0.1 hasAlpha:NO];
+    NSData *jpegData = [self createJPEGDataWithSize:CGSizeMake(20, 20)];
+    NSData *corruptData = [@"GIF89a_corrupt_bytes" dataUsingEncoding:NSUTF8StringEncoding];
+
+    XCTestExpectation *exp1 = [self expectationWithDescription:@"single frame"];
+    [SeafAnimatedImagePlayer probeAnimatableWithData:singleData
+                                            fileName:@"single.gif"
+                                    coverDisplaySize:CGSizeMake(20, 20)
+                                          completion:^(SeafAnimatedImageMetadata * _Nullable metadata) {
+        XCTAssertNil(metadata);
+        [exp1 fulfill];
+    }];
+
+    XCTestExpectation *exp2 = [self expectationWithDescription:@"jpeg masquerading as gif"];
+    [SeafAnimatedImagePlayer probeAnimatableWithData:jpegData
+                                            fileName:@"fake.gif"
+                                    coverDisplaySize:CGSizeMake(20, 20)
+                                          completion:^(SeafAnimatedImageMetadata * _Nullable metadata) {
+        XCTAssertNil(metadata);
+        [exp2 fulfill];
+    }];
+
+    XCTestExpectation *exp3 = [self expectationWithDescription:@"corrupt data"];
+    [SeafAnimatedImagePlayer probeAnimatableWithData:corruptData
+                                            fileName:@"broken.gif"
+                                    coverDisplaySize:CGSizeMake(20, 20)
+                                          completion:^(SeafAnimatedImageMetadata * _Nullable metadata) {
+        XCTAssertNil(metadata);
+        [exp3 fulfill];
+    }];
+
+    [self waitForExpectations:@[exp1, exp2, exp3] timeout:5.0];
+}
+
+#pragma mark - Budget & Scale Alignment Tests
+
+- (void)testPixelBudgetAllowsScreenRecordingAndRejectsOversized {
+    XCTAssertTrue([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(1206, 2622)]);
+    XCTAssertTrue([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(4096, 4096)]);
+    XCTAssertFalse([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(5000, 5000)]);
+    XCTAssertFalse([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(0, 100)]);
+}
+
+- (void)testFrameImageScalePreservesCoverDisplaySize {
+    // 3000x2000 raw frame displayed with a 2000x1333.33 (@1x) or 1000x666.67 (@2x) cover
+    CGImageRef wideCG = [self createSolidCGImageWithSize:CGSizeMake(300, 200) color:UIColor.redColor hasAlpha:NO];
+    UIImage *at2x = [SeafAnimatedImagePlayer frameImageFromCGImage:wideCG
+                                                         orientation:UIImageOrientationUp
+                                                    coverDisplaySize:CGSizeMake(150, 100)];
+    XCTAssertEqualWithAccuracy(at2x.size.width, 150.0, 0.01);
+    XCTAssertEqualWithAccuracy(at2x.size.height, 100.0, 0.01);
+    XCTAssertEqualWithAccuracy(at2x.scale, 2.0, 0.01);
+
+    // Sideways EXIF orientation (Right): pixelWidth for display is CGImageGetHeight (200)
+    UIImage *rotated = [SeafAnimatedImagePlayer frameImageFromCGImage:wideCG
+                                                            orientation:UIImageOrientationRight
+                                                       coverDisplaySize:CGSizeMake(100, 150)];
+    XCTAssertEqualWithAccuracy(rotated.size.width, 100.0, 0.01);
+    XCTAssertEqualWithAccuracy(rotated.size.height, 150.0, 0.01);
+    CGImageRelease(wideCG);
+}
+
+#pragma mark - Playback, Invalidate, Accessibility & Finite Loop Tests
+
+- (void)testAutoPlayDisabledPreventsStart {
+    [SeafAnimatedImagePlayer setAutoPlayEnabledOverride:@(NO)];
+    NSData *gifData = [self createGIFDataWithFrameCount:3 loopCount:0 size:CGSizeMake(24, 24) frameDelay:0.03 hasAlpha:NO];
+    SeafAnimatedImageMetadata *meta = [[SeafAnimatedImageMetadata alloc] init];
+    meta.frameCount = 3;
+    meta.loopCount = 0;
+    meta.pixelSize = CGSizeMake(24, 24);
+
+    __block NSUInteger frames = 0;
+    SeafAnimatedImagePlayer *player = [[SeafAnimatedImagePlayer alloc] initWithData:gifData
+                                                                           metadata:meta
+                                                                   coverDisplaySize:CGSizeMake(24, 24)
+                                                                       frameHandler:^(UIImage * _Nonnull frame) {
+        frames++;
+    }];
+    [player start];
+    XCTAssertFalse(player.isPlaying);
+    XCTAssertEqual(frames, (NSUInteger)0);
+    [player invalidate];
+}
+
+- (void)testPlaybackEmitsFrames_PauseAndInvalidateStopCallbacks {
+    NSData *gifData = [self createGIFDataWithFrameCount:4 loopCount:0 size:CGSizeMake(24, 24) frameDelay:0.03 hasAlpha:NO];
+    NSString *path = [self.tempDir stringByAppendingPathComponent:@"play_test"];
+    [gifData writeToFile:path atomically:YES];
+
+    SeafAnimatedImageMetadata *meta = [[SeafAnimatedImageMetadata alloc] init];
+    meta.frameCount = 4;
+    meta.loopCount = 0;
+    meta.pixelSize = CGSizeMake(24, 24);
+
+    XCTestExpectation *firstFramesExp = [self expectationWithDescription:@"emits frames on main thread"];
+    __block NSUInteger count = 0;
+    __block BOOL fulfilled = NO;
+
+    SeafAnimatedImagePlayer *player = [[SeafAnimatedImagePlayer alloc] initWithFileURL:[NSURL fileURLWithPath:path]
+                                                                              metadata:meta
+                                                                      coverDisplaySize:CGSizeMake(24, 24)
+                                                                          frameHandler:^(UIImage * _Nonnull frame) {
+        XCTAssertTrue([NSThread isMainThread]);
+        XCTAssertEqualWithAccuracy(frame.size.width, 24.0, 0.01);
+        count++;
+        if (count >= 2 && !fulfilled) {
+            fulfilled = YES;
+            [firstFramesExp fulfill];
+        }
+    }];
+    [player start];
+    XCTAssertTrue(player.isPlaying);
+    [self waitForExpectations:@[firstFramesExp] timeout:3.0];
+
+    [player pause];
+    XCTAssertFalse(player.isPlaying);
+    NSUInteger countAtPause = count;
+
+    // Wait briefly to ensure paused player emits no more frames, then resume
+    XCTestExpectation *pauseHoldExp = [self expectationWithDescription:@"pause holds"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [pauseHoldExp fulfill];
+    });
+    [self waitForExpectations:@[pauseHoldExp] timeout:1.0];
+    XCTAssertEqual(count, countAtPause);
+
+    XCTestExpectation *resumeExp = [self expectationWithDescription:@"resume emits"];
+    __block BOOL resumed = NO;
+    // Recreate isn't needed; re-start same player and wait for count to increase
+    [player start];
+    XCTAssertTrue(player.isPlaying);
+    NSTimer *pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        if (count > countAtPause && !resumed) {
+            resumed = YES;
+            [timer invalidate];
+            [resumeExp fulfill];
+        }
+    }];
+    [self waitForExpectations:@[resumeExp] timeout:3.0];
+    [pollTimer invalidate];
+
+    [player invalidate];
+    XCTAssertFalse(player.isPlaying);
+    NSUInteger countAtInvalidate = count;
+
+    XCTestExpectation *invalidateHoldExp = [self expectationWithDescription:@"invalidate drops all further callbacks"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [invalidateHoldExp fulfill];
+    });
+    [self waitForExpectations:@[invalidateHoldExp] timeout:1.0];
+    XCTAssertEqual(count, countAtInvalidate);
+}
+
+- (void)testFiniteLoopCountCompletesAndDoesNotReplay {
+    NSData *gifData = [self createGIFDataWithFrameCount:3 loopCount:1 size:CGSizeMake(20, 20) frameDelay:0.03 hasAlpha:NO];
+    SeafAnimatedImageMetadata *meta = [[SeafAnimatedImageMetadata alloc] init];
+    meta.frameCount = 3;
+    meta.loopCount = 1;
+    meta.pixelSize = CGSizeMake(20, 20);
+
+    XCTestExpectation *doneExp = [self expectationWithDescription:@"single loop finishes"];
+    __block NSUInteger emitted = 0;
+    __block SeafAnimatedImagePlayer *player = nil;
+    player = [[SeafAnimatedImagePlayer alloc] initWithData:gifData
+                                                  metadata:meta
+                                          coverDisplaySize:CGSizeMake(20, 20)
+                                              frameHandler:^(UIImage * _Nonnull frame) {
+        emitted++;
+    }];
+    [player start];
+
+    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer * _Nonnull t) {
+        if (player.hasFinished) {
+            [t invalidate];
+            [doneExp fulfill];
+        }
+    }];
+    [self waitForExpectations:@[doneExp] timeout:3.0];
+    [timer invalidate];
+
+    XCTAssertTrue(player.hasFinished);
+    XCTAssertFalse(player.isPlaying);
+    XCTAssertEqual(emitted, (NSUInteger)3);
+
+    // Calling start again after natural finish must be a no-op
+    [player start];
+    XCTAssertFalse(player.isPlaying);
+    XCTAssertEqual(emitted, (NSUInteger)3);
+    [player invalidate];
+}
+
+#pragma mark - Content ViewController Lifecycle Tests
+
+- (void)testContentViewControllerLifecycleControlsAnimatedPlayer {
+    NSData *gifData = [self createGIFDataWithFrameCount:3 loopCount:0 size:CGSizeMake(24, 24) frameDelay:0.03 hasAlpha:NO];
+    SeafAnimatedImageMetadata *meta = [[SeafAnimatedImageMetadata alloc] init];
+    meta.frameCount = 3;
+    meta.loopCount = 0;
+    meta.pixelSize = CGSizeMake(24, 24);
+
+    SeafPhotoContentViewController *vc = [[SeafPhotoContentViewController alloc] init];
+    [vc loadViewIfNeeded];
+    [vc configureAnimatedPlayerWithFileURL:nil data:gifData metadata:meta coverDisplaySize:CGSizeMake(24, 24)];
+    XCTAssertNotNil(vc.animatedImagePlayer);
+    XCTAssertFalse(vc.animatedImagePlayer.isPlaying);
+
+    [vc didBecomeCurrentVisiblePage];
+    XCTAssertTrue(vc.animatedImagePlayer.isPlaying);
+
+    [vc handleAppDidEnterBackground:[NSNotification notificationWithName:UIApplicationDidEnterBackgroundNotification object:nil]];
+    XCTAssertFalse(vc.animatedImagePlayer.isPlaying);
+
+    [vc handleAppWillEnterForeground:[NSNotification notificationWithName:UIApplicationWillEnterForegroundNotification object:nil]];
+    XCTAssertTrue(vc.animatedImagePlayer.isPlaying);
+
+    [vc didResignCurrentVisiblePage];
+    XCTAssertFalse(vc.animatedImagePlayer.isPlaying);
+
+    [vc prepareForReuse];
+    XCTAssertNil(vc.animatedImagePlayer);
+}
+
+@end
