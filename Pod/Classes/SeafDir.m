@@ -317,7 +317,7 @@ static BOOL SeafFPResponseHasListing(id JSON);
         // to its real name; never show it (resumable plan §3.3).
         if ([type isEqual:@"file"] && [SeafResumableUploadPolicy isStagingName:name])
             continue;
-        NSString *path = [self.path isEqualToString:@"/"] ? [NSString stringWithFormat:@"/%@", name]:[NSString stringWithFormat:@"%@/%@", self.path, name];
+        NSString *path = [self.path stringByAppendingPathComponent:name];
 
         if ([type isEqual:@"file"]) {
             newItem = [[SeafFile alloc] initWithConnection:self.connection oid:[itemInfo objectForKey:@"id"] repoId:self.repoId name:name path:path mtime:[[itemInfo objectForKey:@"mtime"] integerValue:0] size:[[itemInfo objectForKey:@"size"] integerValue:0]];
