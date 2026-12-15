@@ -40,6 +40,7 @@ static const CGFloat kBadgeHeight       = 20.0;
 static const CGFloat kBadgePaddingX     = 8.0;
 static const CGFloat kBadgeFontSize     = 12.0;
 static const CGFloat kBadgeBorderWidth  = 1.0;
+static const CGFloat kBadgeTapTargetSize = 44.0;
 
 static const CGFloat kTitleTopSpacing   = 12.0;   // below the icon row
 static const CGFloat kTitleFontSize     = 14.0;
@@ -52,26 +53,68 @@ static const CGFloat kTimeLineHeight    = 24.0;
 static const CGFloat kMoreGlyphSize     = 24.0;
 static const CGFloat kMoreTapTargetSize = 48.0;
 
-#pragma mark - Padded badge label
+#pragma mark - Tappable published badge
 
-/// "Published" pill: a label that carries its own horizontal padding so it can be laid
-/// out purely from its intrinsic size in any language.
-@interface SeafWikiBadgeLabel : UILabel
+/// "Published" pill control that wraps a padded label and expands its tap target to 44pt
+/// without changing its visual bounds.
+@interface SeafWikiPublishBadgeControl : UIControl
+@property (nonatomic, strong, readonly) UILabel *titleLabel;
 @end
 
-@implementation SeafWikiBadgeLabel
+@implementation SeafWikiPublishBadgeControl
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    if (self = [super initWithFrame:frame]) {
+        _titleLabel = [[UILabel alloc] init];
+        _titleLabel.text = NSLocalizedString(@"Published", @"Seafile");
+        _titleLabel.font = [UIFont systemFontOfSize:kBadgeFontSize];
+        _titleLabel.textColor = [SeafTheme secondaryText];   // spec #666666
+        _titleLabel.textAlignment = NSTextAlignmentCenter;
+        _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_titleLabel];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [_titleLabel.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [_titleLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:kBadgePaddingX],
+            [_titleLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-kBadgePaddingX],
+        ]];
+
+        self.layer.cornerRadius = kBadgeHeight / 2;
+        self.layer.borderWidth = kBadgeBorderWidth;
+        // Spec says rgba(0, 40, 100, 0.12); that is within a hair of the card's own #EEE
+        // outline, so both hairlines share one token rather than differing invisibly.
+        self.layer.borderColor = [SeafTheme cardBorder].CGColor;
+        self.clipsToBounds = YES;
+
+        self.isAccessibilityElement = YES;
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+        self.accessibilityLabel = NSLocalizedString(@"Published", @"Seafile");
+        self.accessibilityHint = NSLocalizedString(@"Open published wiki", @"Seafile");
+    }
+    return self;
+}
 
 - (CGSize)intrinsicContentSize
 {
-    CGSize size = [super intrinsicContentSize];
+    CGSize size = [self.titleLabel intrinsicContentSize];
     size.width += kBadgePaddingX * 2;
     size.height = kBadgeHeight;
     return size;
 }
 
-- (void)drawTextInRect:(CGRect)rect
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event
 {
-    [super drawTextInRect:UIEdgeInsetsInsetRect(rect, UIEdgeInsetsMake(0, kBadgePaddingX, 0, kBadgePaddingX))];
+    CGFloat dx = MAX(0, (kBadgeTapTargetSize - CGRectGetWidth(self.bounds)) / 2);
+    CGFloat dy = MAX(0, (kBadgeTapTargetSize - CGRectGetHeight(self.bounds)) / 2);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -dx, -dy), point);
+}
+
+- (void)setHighlighted:(BOOL)highlighted
+{
+    [super setHighlighted:highlighted];
+    self.alpha = highlighted ? 0.6 : 1.0;
 }
 
 @end
@@ -101,7 +144,7 @@ static const CGFloat kMoreTapTargetSize = 48.0;
 @property (nonatomic, strong) UIView *iconContainer;
 @property (nonatomic, strong) UILabel *iconLabel;
 @property (nonatomic, strong) UIImageView *iconFallbackView;
-@property (nonatomic, strong) SeafWikiBadgeLabel *publishBadge;
+@property (nonatomic, strong, readwrite) SeafWikiPublishBadgeControl *publishBadge;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *timeLabel;
 @property (nonatomic, strong, readwrite) UIButton *moreButton;
@@ -154,19 +197,10 @@ static const CGFloat kMoreTapTargetSize = 48.0;
     _iconFallbackView.hidden = YES;
     _iconFallbackView.translatesAutoresizingMaskIntoConstraints = NO;
 
-    _publishBadge = [[SeafWikiBadgeLabel alloc] init];
-    _publishBadge.text = NSLocalizedString(@"Published", @"Seafile");
-    _publishBadge.font = [UIFont systemFontOfSize:kBadgeFontSize];
-    _publishBadge.textColor = [SeafTheme secondaryText];   // spec #666666
-    _publishBadge.textAlignment = NSTextAlignmentCenter;
-    _publishBadge.layer.cornerRadius = kBadgeHeight / 2;
-    _publishBadge.layer.borderWidth = kBadgeBorderWidth;
-    // Spec says rgba(0, 40, 100, 0.12); that is within a hair of the card's own #EEE
-    // outline, so both hairlines share one token rather than differing invisibly.
-    _publishBadge.layer.borderColor = [SeafTheme cardBorder].CGColor;
-    _publishBadge.clipsToBounds = YES;
+    _publishBadge = [[SeafWikiPublishBadgeControl alloc] init];
     _publishBadge.hidden = YES;
     _publishBadge.translatesAutoresizingMaskIntoConstraints = NO;
+    [_publishBadge addTarget:self action:@selector(publishBadgeTapped:) forControlEvents:UIControlEventTouchUpInside];
 
     _nameLabel = [[UILabel alloc] init];
     _nameLabel.numberOfLines = kTitleMaxLines;
@@ -328,6 +362,7 @@ static const CGFloat kMoreTapTargetSize = 48.0;
 {
     [super prepareForReuse];
     self.onMoreTapped = nil;
+    self.onPublishedBadgeTapped = nil;
     self.moreButton.hidden = YES;
     self.publishBadge.hidden = YES;
     self.iconLabel.text = nil;
@@ -352,6 +387,11 @@ static const CGFloat kMoreTapTargetSize = 48.0;
 - (void)moreButtonTapped:(UIButton *)sender
 {
     if (self.onMoreTapped) self.onMoreTapped();
+}
+
+- (void)publishBadgeTapped:(UIControl *)sender
+{
+    if (self.onPublishedBadgeTapped) self.onPublishedBadgeTapped();
 }
 
 @end
