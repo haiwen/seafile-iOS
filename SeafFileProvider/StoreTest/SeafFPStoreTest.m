@@ -2,6 +2,7 @@
 #import "SeafFPStore.h"
 #import <sqlite3.h>
 #import "SeafFPIdentifier.h"
+#import "SeafFilesAccess.h"
 
 static NSString *gTestDir;
 static int passes = 0, failures = 0;
@@ -1693,6 +1694,12 @@ static void runLocalLockTests(void)
 /// Issue #562: Face ID / Touch ID combined with "Allow Access in Files App".
 static void runFilesAccessRuleTests(void)
 {
+    CHECK(SeafFilesAccessOptIn(@YES), @"explicit boolean permission");
+    CHECK(!SeafFilesAccessOptIn(nil), @"missing permission");
+    for (id stored in @[@NO, NSNull.null, @[], @{}, @"YES", @"1", @1, @2]) {
+        CHECK(!SeafFilesAccessOptIn(stored), @"unexpected permission: %@", stored);
+    }
+
     CHECK(![SeafFPIdentifier isFilesAccessBlockedWithTouchId:NO allowFilesApp:NO], @"no Face ID: not blocked");
     CHECK(![SeafFPIdentifier isFilesAccessBlockedWithTouchId:NO allowFilesApp:YES], @"no Face ID, stale allow: not blocked");
     CHECK([SeafFPIdentifier isFilesAccessBlockedWithTouchId:YES allowFilesApp:NO], @"Face ID without Files access: blocked");

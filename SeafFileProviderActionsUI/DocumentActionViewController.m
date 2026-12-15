@@ -50,10 +50,9 @@ static NSString * const kSeafFPAccountDomainPrefix = @"acct-";
         self.identifierLabel.text = NSLocalizedString(@"There is no account available", @"Seafile");
         self.actionTypeLabel.text = NSLocalizedString(@"Please open Seafile and add an account to start", @"Seafile");
     } else if ([reason isEqualToString:kSeafFPErrorReasonTouchIdEnabled]) {
-        // Normally such accounts have no domain; this is the window before the
-        // app managed to remove it.
+        // Files can still show the account while removal is pending or failed.
         self.identifierLabel.text = NSLocalizedString(@"Face ID / Touch ID is enabled", @"Seafile");
-        self.actionTypeLabel.text = NSLocalizedString(@"Files cannot show this account while Face ID / Touch ID protection is on. Turn it off in Seafile to use the account here.", @"Seafile");
+        self.actionTypeLabel.text = NSLocalizedString(@"To keep Face ID / Touch ID on, turn on \"Allow Access in Files App\" for this account in Seafile settings. You can also turn off Face ID / Touch ID.", @"Seafile");
     } else if ([reason isEqualToString:kSeafFPErrorReasonNotAuthenticated] || (notAuthenticated && accountDomain)) {
         // Our extension: the session expired or an encrypted library is locked.
         self.identifierLabel.text = NSLocalizedString(@"Sign in to Seafile", @"Seafile");
@@ -62,7 +61,7 @@ static NSString * const kSeafFPAccountDomainPrefix = @"acct-";
         // The system's default domain (issue #562): iOS shows it when no account has
         // a domain, and fails it before our extension runs, so there is no reason.
         self.identifierLabel.text = NSLocalizedString(@"Seafile isn't available here", @"Seafile");
-        self.actionTypeLabel.text = NSLocalizedString(@"If Face ID / Touch ID is on in Seafile, your account won't appear here. To use it here, turn on \"Allow Access in Files App\" in Seafile settings, or turn off Face ID / Touch ID. If you haven't signed in yet, open Seafile and add an account.", @"Seafile");
+        self.actionTypeLabel.text = NSLocalizedString(@"If Face ID / Touch ID is on, turn on \"Allow Access in Files App\" in Seafile settings or turn off Face ID / Touch ID. If you haven't signed in yet, open Seafile and add an account.", @"Seafile");
     } else if (providerError && error.code == NSFileProviderErrorServerUnreachable) {
         self.identifierLabel.text = NSLocalizedString(@"Seafile server unreachable", @"Seafile");
         self.actionTypeLabel.text = NSLocalizedString(@"Check the network connection and try again.", @"Seafile");

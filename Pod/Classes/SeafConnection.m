@@ -27,6 +27,7 @@
 #import "SeafFileOperationManager.h"
 #import "SeafUploadFileModel.h"
 #import "SeafConstants.h"
+#import "SeafFilesAccess.h"
 #import "SeafRetryBackoff.h"
 
 enum {
@@ -621,7 +622,7 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
 - (BOOL)allowFilesAppWithTouchId
 {
-    return [[SeafStorage.sharedObject objectForKey:[self allowFilesAppWithTouchIdKey]] boolValue];
+    return SeafFilesAccessOptIn([SeafStorage.sharedObject objectForKey:[self allowFilesAppWithTouchIdKey]]);
 }
 
 - (void)setAllowFilesAppWithTouchId:(BOOL)allow

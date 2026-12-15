@@ -6,6 +6,7 @@
 // without adding test accounts or launch-time fixtures to the shipping app.
 @interface NSObject (LayoutTestAppAPI)
 - (void)initTabController;
+- (void)reloadTableData;
 - (UINavigationController *)masterNavController:(int)index;
 - (UIViewController *)detailViewControllerAtIndex:(int)index;
 - (void)setPreViewItem:(id)item master:(UIViewController *)master;
@@ -397,6 +398,37 @@ static Class LayoutOfflineSearchDirectoryClass(void) {
     [cell layoutIfNeeded];
     XCTAssertLessThanOrEqual(CGRectGetMaxY(cell.textLabel.frame), CGRectGetMinY(cell.detailTextLabel.frame));
     [self attach:@"file-row-fixed-fonts"];
+}
+
+- (void)testFilesRetryRowWithAndWithoutAccessSwitch {
+    UITabBarController *tabs = [self appTabs];
+    tabs.selectedIndex = 4;
+    [self mount:tabs size:CGSizeMake(320, 844) category:UIContentSizeCategoryLarge];
+    id app = UIApplication.sharedApplication.delegate;
+    UITableViewController *settings = (id)[app masterNavController:4].topViewController;
+    UITableView *table = settings.tableView;
+    // Exercise the real static storyboard rows without registering a Files domain.
+    [settings setValue:@"Access is allowed, but the system couldn't update this account in the Files app."
+                forKey:@"filesSyncFailure"];
+    [settings reloadTableData];
+    for (NSNumber *visible in @[@NO, @YES]) {
+        [settings setValue:visible forKey:@"filesAccessRowVisible"];
+        [table reloadData];
+        [self settle];
+        NSInteger row = visible.boolValue ? 4 : 3;
+        XCTAssertEqual([table numberOfRowsInSection:0], row + 1);
+        NSIndexPath *path = [NSIndexPath indexPathForRow:row inSection:0];
+        UITableViewCell *cell = [table cellForRowAtIndexPath:path];
+        XCTAssertEqualObjects(cell.accessibilityIdentifier, @"files_sync_status");
+        XCTAssertTrue(cell.accessibilityTraits & UIAccessibilityTraitButton);
+        UILabel *label = cell.detailTextLabel;
+        CGFloat height = [label sizeThatFits:CGSizeMake(label.bounds.size.width, CGFLOAT_MAX)].height;
+        XCTAssertGreaterThanOrEqual(label.bounds.size.height + 1, height);
+        XCTAssertLessThanOrEqual(CGRectGetMaxY(label.frame), cell.contentView.bounds.size.height + 1);
+    }
+    [settings setValue:nil forKey:@"filesSyncFailure"];
+    [settings reloadTableData];
+    XCTAssertEqual([table numberOfRowsInSection:0], 3);
 }
 
 - (void)testSettingsRowsKeepFixedFontsAtNarrowWidth {
