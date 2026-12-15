@@ -34,6 +34,9 @@ extern NSString * const SeafWikiTypeGroup;
 @property (nonatomic, copy, nullable) NSString *color;      // seahub hex color, e.g. "#ff9800"
 @property (nonatomic, copy, nullable) NSString *permission;
 @property (nonatomic, copy, nullable) NSString *publicUrl;
+@property (nonatomic, copy, nullable) NSString *publicUrlSuffix;
+@property (nonatomic, assign) BOOL enableServerRender;
+@property (nonatomic, assign) BOOL supportsServerRender;
 @property (nonatomic, copy, nullable) NSString *slug;
 @property (nonatomic, copy, nullable) NSString *repoId;
 @property (nonatomic, copy, nullable) NSString *type;       // "mine", "shared", or set to SeafWikiTypeOld
@@ -52,6 +55,24 @@ extern NSString * const SeafWikiTypeGroup;
 
 /// Hex color for the icon, falling back to seahub's default when the server sends none.
 - (NSString *)iconColorHex;
+
+/// Strips trailing slashes from a server address.
++ (NSString *)normalizedServerAddress:(nullable NSString *)address;
+
+/// Publish URL prefix ending with "/wiki/publish/". Preserves any configured public
+/// domain in `publicUrl` before falling back to `address`.
+- (NSString *)publicUrlPrefixWithServerAddress:(nullable NSString *)address;
+
+/// Custom URL suffix (prefers `publicUrlSuffix`, falling back to the tail of `publicUrl`).
+- (nullable NSString *)effectivePublicUrlSuffixWithServerAddress:(nullable NSString *)address;
+
+/// Full URL to open the published wiki page (prefers `publicUrl`, else prefix + suffix).
+- (nullable NSString *)resolvedPublicUrlWithServerAddress:(nullable NSString *)address;
+
+/// Updates publish state fields after publishing, republishing, unpublishing, or syncing details.
+- (void)updatePublishStateWithSuffix:(nullable NSString *)suffix
+                  enableServerRender:(BOOL)enableServerRender
+                       serverAddress:(nullable NSString *)address;
 
 @end
 

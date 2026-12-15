@@ -94,6 +94,8 @@
 		7354777D2C3444E394BB2F31 /* libPods-SeafAction.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 159E0D2A7419F67E532A240F /* libPods-SeafAction.a */; };
 		78139AE17AA4FF6B02B6034D /* IPadLayoutTests.m in Sources */ = {isa = PBXBuildFile; fileRef = BB1C4D732B254AED923F64A5 /* IPadLayoutTests.m */; };
 		A7E1C0DE5EAF1EB0057E5701 /* WikiWebViewTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C0DE5EAF1EB0057E5702 /* WikiWebViewTests.m */; };
+		D1A2B3C4E5F60718293A4B03 /* SeafWikiPublishViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = D1A2B3C4E5F60718293A4B02 /* SeafWikiPublishViewController.m */; };
+		D1A2B3C4E5F60718293A4B05 /* WikiPublishTests.m in Sources */ = {isa = PBXBuildFile; fileRef = D1A2B3C4E5F60718293A4B04 /* WikiPublishTests.m */; };
 		A618251A5F4E493EB2CB8CF0 /* ActivityPreviewTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */; };
 		53EC99E80C4D4ABFAD7CDE54 /* DirectoryPathTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */; };
 		354F4948B74F4834AC2336B4 /* PhotoBackupTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */; };
@@ -1348,6 +1350,9 @@
 		BAFF000000000000FFFE0003 /* SeafPhotoHeroAnimator.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SeafPhotoHeroAnimator.m; sourceTree = "<group>"; };
 		BB1C4D732B254AED923F64A5 /* IPadLayoutTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = IPadLayoutTests.m; sourceTree = "<group>"; };
 		A7E1C0DE5EAF1EB0057E5702 /* WikiWebViewTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = WikiWebViewTests.m; sourceTree = "<group>"; };
+		D1A2B3C4E5F60718293A4B01 /* SeafWikiPublishViewController.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = SeafWikiPublishViewController.h; sourceTree = "<group>"; };
+		D1A2B3C4E5F60718293A4B02 /* SeafWikiPublishViewController.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = SeafWikiPublishViewController.m; sourceTree = "<group>"; };
+		D1A2B3C4E5F60718293A4B04 /* WikiPublishTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = WikiPublishTests.m; sourceTree = "<group>"; };
 		A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = ActivityPreviewTests.m; sourceTree = "<group>"; };
 		53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = DirectoryPathTests.m; sourceTree = "<group>"; };
 		354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = PhotoBackupTests.m; sourceTree = "<group>"; };
@@ -1582,6 +1587,7 @@
 			children = (
 				BB1C4D732B254AED923F64A5 /* IPadLayoutTests.m */,
 				A7E1C0DE5EAF1EB0057E5702 /* WikiWebViewTests.m */,
+				D1A2B3C4E5F60718293A4B04 /* WikiPublishTests.m */,
 				A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */,
 				53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */,
 				354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */,
@@ -1920,6 +1926,8 @@
 				E2F538AD6158FC9F31E5C54D /* SeafWikiModel.m */,
 				D337E3A761DBD14989ADC49C /* SeafWikiViewController.h */,
 				27192FBD78A91A8AE45E053D /* SeafWikiViewController.m */,
+				D1A2B3C4E5F60718293A4B01 /* SeafWikiPublishViewController.h */,
+				D1A2B3C4E5F60718293A4B02 /* SeafWikiPublishViewController.m */,
 				299557302F75C46D4EC6FC3C /* SeafWikiWebViewController.h */,
 				ACB60280293B649179470147 /* SeafWikiWebViewController.m */,
 				7919C0097090FEE2B1354667 /* SeafSafariStyleToolbar.h */,
@@ -3683,6 +3691,7 @@
 				BA1C0F70000000000000000B /* SeafWikiCell.m in Sources */,
 				BA1C0F70000000000000000C /* SeafWikiGroupHeader.m in Sources */,
 				D39F0DA10361CD52EAD6E7D5 /* SeafWikiViewController.m in Sources */,
+				D1A2B3C4E5F60718293A4B03 /* SeafWikiPublishViewController.m in Sources */,
 				E5C6A2114E5D69744EE4E837 /* SeafWikiWebViewController.m in Sources */,
 				CBF3F952B96D7D3835F945A4 /* SeafWebViewBridge.m in Sources */,
 				191136FB3E23E08CD24606D5 /* SeafSafariStyleToolbar.m in Sources */,
@@ -3760,6 +3769,7 @@
 			files = (
 				78139AE17AA4FF6B02B6034D /* IPadLayoutTests.m in Sources */,
 				A7E1C0DE5EAF1EB0057E5701 /* WikiWebViewTests.m in Sources */,
+				D1A2B3C4E5F60718293A4B05 /* WikiPublishTests.m in Sources */,
 				A618251A5F4E493EB2CB8CF0 /* ActivityPreviewTests.m in Sources */,
 				53EC99E80C4D4ABFAD7CDE54 /* DirectoryPathTests.m in Sources */,
 				354F4948B74F4834AC2336B4 /* PhotoBackupTests.m in Sources */,
