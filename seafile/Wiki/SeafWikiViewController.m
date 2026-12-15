@@ -9,6 +9,7 @@
 #import "SeafWikiModel.h"
 #import "SeafAppDelegate.h"
 #import "SeafWikiWebViewController.h"
+#import "SeafWikiPublishViewController.h"
 #import "SeafLoadingView.h"
 #import "SVProgressHUD.h"
 #import "Debug.h"
@@ -31,6 +32,7 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, strong) NSArray *sections; // array of arrays; each section = @[SeafWikiGroup, SeafWikiInfo, ...]
 @property (nonatomic, assign) NSUInteger loadGeneration;
+@property (nonatomic, assign) BOOL needsSilentRefresh;
 @end
 
 @implementation SeafWikiViewController
@@ -58,6 +60,9 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
     [super viewWillAppear:animated];
     if (self.sections.count == 0) {
         [self loadData];
+    } else if (self.needsSilentRefresh) {
+        self.needsSilentRefresh = NO;
+        [self loadData];
     }
 }
 
@@ -66,6 +71,7 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
         _connection = connection;
         _sections = @[];
         _loadGeneration++;
+        _needsSilentRefresh = NO;
         // Clear the placeholder until the new connection's data has loaded.
         self.collectionView.backgroundView = nil;
         [self.collectionView reloadData];
@@ -329,6 +335,9 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
         CGRect buttonRect = [cell.moreButton convertRect:cell.moreButton.bounds toView:weakSelf.view];
         [weakSelf showActionsForWiki:wiki sourceRect:buttonRect];
     };
+    cell.onPublishedBadgeTapped = ^{
+        [weakSelf openPublishedWiki:wiki];
+    };
     return cell;
 }
 
@@ -356,6 +365,17 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
 
     SeafWikiWebViewController *vc = [[SeafWikiWebViewController alloc] initWithURL:url connection:_connection showSafariToolbar:YES wikiName:wiki.name];
     vc.hidesBottomBarWhenPushed = YES;
+    self.needsSilentRefresh = YES;
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)openPublishedWiki:(SeafWikiInfo *)wiki {
+    NSString *url = [wiki resolvedPublicUrlWithServerAddress:_connection.address];
+    if (url.length == 0) return;
+
+    SeafWikiWebViewController *vc = [[SeafWikiWebViewController alloc] initWithURL:url connection:_connection showSafariToolbar:YES wikiName:wiki.name];
+    vc.hidesBottomBarWhenPushed = YES;
+    self.needsSilentRefresh = YES;
     [self.navigationController pushViewController:vc animated:YES];
 }
 
@@ -369,16 +389,10 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
         [self renameWiki:wiki];
     }]];
 
-    // Publish or Unpublish based on current state
-    if (wiki.isPublished) {
-        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Unpublish", @"Seafile") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self unpublishWiki:wiki];
-        }]];
-    } else {
-        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Publish Wiki", @"Seafile") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self publishWiki:wiki];
-        }]];
-    }
+    // Publish (unified sheet for both unpublished and published states)
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Publish", @"Seafile") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self presentPublishSheetForWiki:wiki];
+    }]];
 
     // Delete
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Delete Wiki", @"Seafile") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
@@ -455,77 +469,16 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)publishWiki:(SeafWikiInfo *)wiki {
-    NSString *urlPrefix = [NSString stringWithFormat:@"%@/wiki/publish/", _connection.address];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Publish Wiki", @"Seafile")
-                                                                  message:NSLocalizedString(@"Publish wiki url tip", @"Seafile")
-                                                           preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = [NSString stringWithFormat:@"%@%@", urlPrefix, NSLocalizedString(@"Publish wiki custom url", @"Seafile")];
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo;
-    }];
-
+- (void)presentPublishSheetForWiki:(SeafWikiInfo *)wiki {
+    SeafWikiPublishViewController *vc = [[SeafWikiPublishViewController alloc] initWithWiki:wiki connection:_connection];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", @"Seafile") style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"OK", @"Seafile") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *publishUrl = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if (publishUrl.length == 0) return;
-
-        // Custom part of a full publish URL must be 5-30 characters (matches Android).
-        if ([publishUrl hasPrefix:urlPrefix]) {
-            NSUInteger customLength = publishUrl.length - urlPrefix.length;
-            if (customLength < 5 || customLength > 30) {
-                [SVProgressHUD showInfoWithStatus:NSLocalizedString(@"Publish wiki url tip", @"Seafile")];
-                return;
-            }
-        }
-
-        [SVProgressHUD showWithStatus:NSLocalizedString(@"Publishing...", @"Seafile")];
-        NSString *url = [NSString stringWithFormat:@"%@/wiki2/%@/publish/", API_URL_V21, wiki.wikiId];
-        NSString *form = [NSString stringWithFormat:@"publish_url=%@", [publishUrl escapedPostForm]];
-        [weakSelf.connection sendPost:url form:form
-                              success:^(NSURLRequest *req, NSHTTPURLResponse *resp, id JSON) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Success", @"Seafile")];
-                [weakSelf loadData];
-            });
-        } failure:^(NSURLRequest *req, NSHTTPURLResponse *resp, id JSON, NSError *err) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to publish wiki", @"Seafile")];
-                // Reload even on failure: the request may have succeeded server-side.
-                [weakSelf loadData];
-            });
-        }];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)unpublishWiki:(SeafWikiInfo *)wiki {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Unpublish", @"Seafile")
-                                                                  message:NSLocalizedString(@"Unpublish wiki tip", @"Seafile")
-                                                           preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", @"Seafile") style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"OK", @"Seafile") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        [SVProgressHUD showWithStatus:NSLocalizedString(@"Processing...", @"Seafile")];
-        NSString *url = [NSString stringWithFormat:@"%@/wiki2/%@/publish/", API_URL_V21, wiki.wikiId];
-        [weakSelf.connection sendDelete:url
-                                success:^(NSURLRequest *req, NSHTTPURLResponse *resp, id JSON) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Success", @"Seafile")];
-                [weakSelf loadData];
-            });
-        } failure:^(NSURLRequest *req, NSHTTPURLResponse *resp, id JSON, NSError *err) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to unpublish wiki", @"Seafile")];
-                // Reload even on failure: the request may have succeeded server-side.
-                [weakSelf loadData];
-            });
-        }];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    vc.onPublishStateChanged = ^(SeafWikiInfo *updatedWiki) {
+        [weakSelf loadData];
+    };
+    vc.onViewPublishedWiki = ^(SeafWikiInfo *updatedWiki, NSString *publicUrl) {
+        [weakSelf openPublishedWiki:updatedWiki];
+    };
+    [self presentViewController:vc animated:YES completion:nil];
 }
 
 @end

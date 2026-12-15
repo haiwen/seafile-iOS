@@ -24,7 +24,6 @@ NSString * const SeafWikiTypeGroup  = @"group";
 - (instancetype)initWithWiki2JSON:(NSDictionary *)json {
     if (self = [super init]) {
         _wikiId       = [self stringValue:json[@"id"]];
-        _isPublished  = [json[@"is_published"] boolValue];
         _name         = [self stringValue:json[@"name"]] ?: @"";
         _owner        = [self stringValue:json[@"owner"]];
         _ownerNickname = [self stringValue:json[@"owner_nickname"]];
@@ -33,6 +32,13 @@ NSString * const SeafWikiTypeGroup  = @"group";
         _color        = [self stringValue:json[@"color"]];
         _permission   = [self stringValue:json[@"permission"]];
         _publicUrl    = [self stringValue:json[@"public_url"]];
+        _publicUrlSuffix = [self stringValue:json[@"public_url_suffix"]];
+        // Seahub uses the saved suffix for both the badge and the dialog.
+        // Older servers may only return is_published and a full URL.
+        _isPublished = _publicUrlSuffix != nil ? _publicUrlSuffix.length > 0 : [[self stringValue:json[@"is_published"]] boolValue];
+        id serverRenderVal = json[@"enable_server_render"];
+        _supportsServerRender = (serverRenderVal != nil && ![serverRenderVal isKindOfClass:[NSNull class]]);
+        _enableServerRender = _supportsServerRender ? [serverRenderVal boolValue] : NO;
         _slug         = [self stringValue:json[@"slug"]];
         _repoId       = [self stringValue:json[@"repo_id"]];
         _type         = [self stringValue:json[@"type"]];
@@ -73,6 +79,91 @@ NSString * const SeafWikiTypeGroup  = @"group";
 - (NSString *)iconColorHex
 {
     return self.color.length > 0 ? self.color : kSeafWikiDefaultIconColor;
+}
+
++ (NSString *)normalizedServerAddress:(nullable NSString *)address
+{
+    if (address.length == 0) return @"";
+    NSString *trimmed = [address stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([trimmed hasSuffix:@"/"]) {
+        trimmed = [trimmed substringToIndex:trimmed.length - 1];
+    }
+    return trimmed;
+}
+
+- (NSString *)publicUrlPrefixWithServerAddress:(nullable NSString *)address
+{
+    static NSString * const kWikiPublishMarker = @"/wiki/publish/";
+    if (self.publicUrl.length > 0) {
+        NSRange range = [self.publicUrl rangeOfString:kWikiPublishMarker];
+        if (range.location != NSNotFound) {
+            return [self.publicUrl substringToIndex:NSMaxRange(range)];
+        }
+    }
+    NSString *normalized = [self.class normalizedServerAddress:address];
+    if (normalized.length > 0) {
+        return [normalized stringByAppendingString:kWikiPublishMarker];
+    }
+    return kWikiPublishMarker;
+}
+
+- (nullable NSString *)effectivePublicUrlSuffixWithServerAddress:(nullable NSString *)address
+{
+    NSString *suffix = [self.publicUrlSuffix stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (self.publicUrlSuffix != nil) {
+        return suffix.length > 0 ? suffix : nil;
+    }
+    static NSString * const kWikiPublishMarker = @"/wiki/publish/";
+    if (self.publicUrl.length > 0) {
+        NSRange range = [self.publicUrl rangeOfString:kWikiPublishMarker];
+        if (range.location != NSNotFound) {
+            NSString *tail = [self.publicUrl substringFromIndex:NSMaxRange(range)];
+            while ([tail hasSuffix:@"/"]) {
+                tail = [tail substringToIndex:tail.length - 1];
+            }
+            if (tail.length > 0) return tail;
+        }
+    }
+    return nil;
+}
+
+- (nullable NSString *)resolvedPublicUrlWithServerAddress:(nullable NSString *)address
+{
+    if (!self.isPublished) return nil;
+    if ([self.type isEqualToString:SeafWikiTypeOld]) {
+        if (self.publicUrl.length > 0) return self.publicUrl;
+        NSString *normalized = [self.class normalizedServerAddress:address];
+        if (self.slug.length > 0 && normalized.length > 0) {
+            return [NSString stringWithFormat:@"%@/published/%@", normalized, self.slug];
+        }
+        return nil;
+    }
+    if (self.publicUrl.length > 0) {
+        return self.publicUrl;
+    }
+    NSString *suffix = [self effectivePublicUrlSuffixWithServerAddress:address];
+    if (suffix.length == 0) return nil;
+    return [[self publicUrlPrefixWithServerAddress:address] stringByAppendingString:suffix];
+}
+
+- (void)updatePublishStateWithSuffix:(nullable NSString *)suffix
+                  enableServerRender:(BOOL)enableServerRender
+                       serverAddress:(nullable NSString *)address
+{
+    // Derive prefix before mutating publicUrl so a custom SERVICE_URL host is preserved.
+    NSString *prefix = [self publicUrlPrefixWithServerAddress:address];
+    NSString *trimmed = [suffix stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length > 0) {
+        self.isPublished = YES;
+        self.publicUrlSuffix = trimmed;
+        self.publicUrl = [prefix stringByAppendingString:trimmed];
+        self.enableServerRender = enableServerRender;
+    } else {
+        self.isPublished = NO;
+        self.publicUrlSuffix = nil;
+        self.publicUrl = nil;
+        self.enableServerRender = NO;
+    }
 }
 
 /// Safely extract a string value from a JSON value (handles NSNull and numeric types)

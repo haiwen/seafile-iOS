@@ -21,7 +21,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Anchor for the iPad popover presented from the "more" button.
 @property (nonatomic, strong, readonly) UIButton *moreButton;
 
+/// Tappable "Published" pill control.
+@property (nonatomic, strong, readonly) UIControl *publishBadge;
+
 @property (nonatomic, copy, nullable) void (^onMoreTapped)(void);
+@property (nonatomic, copy, nullable) void (^onPublishedBadgeTapped)(void);
 
 - (void)configureWithWiki:(SeafWikiInfo *)wiki;
 
