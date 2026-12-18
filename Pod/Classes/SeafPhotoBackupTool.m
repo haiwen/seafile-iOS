@@ -331,60 +331,62 @@
     SeafDirNameLookup lookupName = nil;
     
     for (PHAsset *asset in result) {
-        if ([self currentScanGeneration] != generation) {
-            return;
-        }
-        // Failed a moment ago: stays queued, and gets its turn when its wait is over.
-        if (asset && [self isPhotoWaitingAfterFailure:asset.localIdentifier at:now]) {
-            waiting++;
-            continue;
-        }
-        if (asset) {
-            if (!hasFreshPhoto) {
-                @synchronized (self.photoFailures) {
-                    hasFreshPhoto = SeafRetryBackoffFailures(self.photoFailures, asset.localIdentifier) == 0;
-                }
+        @autoreleasepool {
+            if ([self currentScanGeneration] != generation) {
+                return;
             }
-            SeafPhotoAsset *photoAsset = [[SeafPhotoAsset alloc] initWithAsset:asset isCompress:NO];
-            NSString *filename = [photoAsset uploadNameWithLivePhotoEnabled:uploadLivePhotoEnabled useJpgForStaticPhoto:useJpg];
-            if (!filename.length) {
-                [self removeUploadPhoto:asset.localIdentifier forGeneration:generation];
+            // Failed a moment ago: stays queued, and gets its turn when its wait is over.
+            if (asset && [self isPhotoWaitingAfterFailure:asset.localIdentifier at:now]) {
+                waiting++;
                 continue;
             }
-            NSString *expectedFilename = filename;
-            
-            // Use actual server filename for case-insensitive overwrite on Linux
-            if (!lookupName) {
-                lookupName = [dir caseInsensitiveNameLookup];
+            if (asset) {
+                if (!hasFreshPhoto) {
+                    @synchronized (self.photoFailures) {
+                        hasFreshPhoto = SeafRetryBackoffFailures(self.photoFailures, asset.localIdentifier) == 0;
+                    }
+                }
+                SeafPhotoAsset *photoAsset = [[SeafPhotoAsset alloc] initWithAsset:asset isCompress:NO];
+                NSString *filename = [photoAsset uploadNameWithLivePhotoEnabled:uploadLivePhotoEnabled useJpgForStaticPhoto:useJpg];
+                if (!filename.length) {
+                    [self removeUploadPhoto:asset.localIdentifier forGeneration:generation];
+                    continue;
+                }
+                NSString *expectedFilename = filename;
+
+                // Use actual server filename for case-insensitive overwrite on Linux
+                if (!lookupName) {
+                    lookupName = [dir caseInsensitiveNameLookup];
+                }
+                NSString *actualFilename = lookupName(filename);
+                if (actualFilename) {
+                    filename = actualFilename;
+                }
+
+                NSString *path = [self stagingPathForFilename:filename generation:generation];
+                SeafUploadFile *file = [[SeafUploadFile alloc] initWithPath:path];
+                file.lastModified = asset.modificationDate;
+                file.retryable = false;
+                // Same asset, same backup folder: same task, so an interrupted segmented upload resumes.
+                file.model.taskId = [self resumableTaskIdForAsset:asset dir:dir];
+                file.model.uploadFileAutoSync = true;
+                file.model.overwrite = true;
+                file.model.expectedFilename = expectedFilename;
+                file.model.backupLivePhotoSetting = @(uploadLivePhotoEnabled);
+                file.model.backupJpgSetting = @(useJpg);
+                file.model.backupPreparationGeneration = @(generation);
+                if (photoAsset.isLivePhoto && uploadLivePhotoEnabled) {
+                    file.model.isLivePhoto = YES;
+                }
+
+                [file setPHAsset:asset url:photoAsset.ALAssetURL];
+                file.udir = dir;
+                [file setCompletionBlock:^(SeafUploadFile *file, NSString *oid, NSError *error) {
+                    [self autoSyncFileUploadComplete:file error:error];
+                }];
+                Debug("Add file %@ to upload list: %@ current %u", filename, dir.path, (unsigned)self.photosArray.count);
+                [uploadFilesArray addObject:file];
             }
-            NSString *actualFilename = lookupName(filename);
-            if (actualFilename) {
-                filename = actualFilename;
-            }
-            
-            NSString *path = [self stagingPathForFilename:filename generation:generation];
-            SeafUploadFile *file = [[SeafUploadFile alloc] initWithPath:path];
-            file.lastModified = asset.modificationDate;
-            file.retryable = false;
-            // Same asset, same backup folder: same task, so an interrupted segmented upload resumes.
-            file.model.taskId = [self resumableTaskIdForAsset:asset dir:dir];
-            file.model.uploadFileAutoSync = true;
-            file.model.overwrite = true;
-            file.model.expectedFilename = expectedFilename;
-            file.model.backupLivePhotoSetting = @(uploadLivePhotoEnabled);
-            file.model.backupJpgSetting = @(useJpg);
-            file.model.backupPreparationGeneration = @(generation);
-            if (photoAsset.isLivePhoto && uploadLivePhotoEnabled) {
-                file.model.isLivePhoto = YES;
-            }
-            
-            [file setPHAsset:asset url:photoAsset.ALAssetURL];
-            file.udir = dir;
-            [file setCompletionBlock:^(SeafUploadFile *file, NSString *oid, NSError *error) {
-                [self autoSyncFileUploadComplete:file error:error];
-            }];
-            Debug("Add file %@ to upload list: %@ current %u", filename, dir.path, (unsigned)self.photosArray.count);
-            [uploadFilesArray addObject:file];
         }
     }
     
@@ -413,7 +415,8 @@
 - (BOOL)canEnqueuePhotoUploadsForGeneration:(NSUInteger)generation directory:(SeafDir *)dir {
     // Call while holding scanStartLock so pause cannot invalidate between this check and enqueue.
     return [self currentScanGeneration] == generation && self.inAutoSync &&
-        !self.connection.photoBackupPaused && self.syncDir == dir;
+        !self.connection.photoBackupPaused && self.syncDir == dir &&
+        dir.repoId.length > 0 && [dir.repoId isEqualToString:self.connection.autoSyncRepo];
 }
 
 - (void)uploadPhotoByIdentifier:(NSString *)localIdentifier generation:(NSUInteger)generation {
@@ -548,7 +551,11 @@
 /// same generation is already scanning, or the scan was superseded by resetAll.
 - (BOOL)filterOutNeedUploadPhotosForGeneration:(NSUInteger)generation {
     PHFetchResult *result = [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeSmartAlbum subtype:PHAssetCollectionSubtypeSmartAlbumUserLibrary options:nil];
-    
+    PHAssetCollection *collection = result.firstObject;
+    if (!collection) {
+        return NO;
+    }
+
     // One step with the generation check: a pause / resume cannot slip in between
     // and have this scan clear the next one's candidates and tasks.
     NSPredicate *predicate;
@@ -587,8 +594,7 @@
         
     PHFetchOptions *fetchOptions = [[PHFetchOptions alloc] init];
     fetchOptions.predicate = predicate;
-    PHAssetCollection *collection = result.firstObject;
-    
+
     PHFetchResult *fetch = [PHAsset fetchAssetsInAssetCollection:collection options:fetchOptions];
     if ([self currentScanGeneration] != generation) {
         return NO;
@@ -599,31 +605,33 @@
           self.connection.isUploadLivePhotoEnabled, firstTimeSync);
     
     [fetch enumerateObjectsUsingBlock:^(PHAsset *asset, NSUInteger idx, BOOL * _Nonnull stop) {
-        if ([self currentScanGeneration] != generation) {
-            *stop = YES;
-            return;
-        }
-        NSString *identifier = asset.localIdentifier;
-        NSString *cacheKey = [self.accountIdentifier stringByAppendingString:identifier];
-        if (!firstTimeSync && [cachedPhotoIdentifiers containsObject:cacheKey]) {
-            return;
-        }
+        @autoreleasepool {
+            if ([self currentScanGeneration] != generation) {
+                *stop = YES;
+                return;
+            }
+            NSString *identifier = asset.localIdentifier;
+            NSString *cacheKey = [self.accountIdentifier stringByAppendingString:identifier];
+            if (!firstTimeSync && [cachedPhotoIdentifiers containsObject:cacheKey]) {
+                return;
+            }
 
-        NSString *name = [SeafPhotoAsset nameForAsset:asset];
-        if (!name.length) {
-            return;
-        }
-        BOOL isUploading = [self isPhotoUploadingWithIdentifier:identifier];
-        if (firstTimeSync && [self isPhotoNameOnServer:name]) {
-            [self setPhotoUploadedIdentifier:identifier];
-            return;
-        }
-        // A photo missing from the snapshot may have finished uploading since it was read.
-        if (!firstTimeSync && [[SeafRealmManager shared] isPhotoExistInRealm:cacheKey forAccount:self.accountIdentifier]) {
-            return;
-        }
-        if (!isUploading && ![self addUploadPhoto:identifier forGeneration:generation]) {
-            *stop = YES;
+            NSString *name = [SeafPhotoAsset nameForAsset:asset];
+            if (!name.length) {
+                return;
+            }
+            BOOL isUploading = [self isPhotoUploadingWithIdentifier:identifier];
+            if (firstTimeSync && [self isPhotoNameOnServer:name]) {
+                [self setPhotoUploadedIdentifier:identifier];
+                return;
+            }
+            // A photo missing from the snapshot may have finished uploading since it was read.
+            if (!firstTimeSync && [[SeafRealmManager shared] isPhotoExistInRealm:cacheKey forAccount:self.accountIdentifier]) {
+                return;
+            }
+            if (!isUploading && ![self addUploadPhoto:identifier forGeneration:generation]) {
+                *stop = YES;
+            }
         }
     }];
     
@@ -724,6 +732,8 @@
             _scanGeneration += 1;
             _photosArray = [[NSMutableArray alloc] init];
             _photosSet = [[NSMutableSet alloc] init];
+            _inCheckPhotos = false;
+            _syncDir = nil;
         }
         [[SeafRealmManager shared] clearAllCachedPhotosInAccount:self.accountIdentifier];
     }
@@ -735,6 +745,8 @@
         _scanGeneration += 1;
         _photosArray = [[NSMutableArray alloc] init];
         _photosSet = [[NSMutableSet alloc] init];
+        _inCheckPhotos = false;
+        _syncDir = nil;
     } }
 }
 

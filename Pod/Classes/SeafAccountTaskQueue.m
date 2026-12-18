@@ -18,6 +18,7 @@
 #import "SeafPhotoBackupTool.h"
 #import "SeafUploadFile.h"
 #import "SeafUploadFileModel.h"
+#import "SeafResumableUploadDefines.h"
 #import "SeafResumableUploadStore.h"
 
 #define THUMB_MAX_COUNT 20
@@ -555,18 +556,32 @@
         [op cancel];
     }
     // Clear ongoing and waiting upload task arrays, and move them to cancelledTasks
+    NSMutableArray<SeafUploadFile *> *movedToCancelled = [NSMutableArray array];
     @synchronized (self.ongoingTasks) {
-        [self.cancelledTasks addObjectsFromArray:self.ongoingTasks];
+        [movedToCancelled addObjectsFromArray:self.ongoingTasks];
         [self.ongoingTasks removeAllObjects];
     }
     @synchronized (self.waitingTasks) {
-        [self.cancelledTasks addObjectsFromArray:self.waitingTasks];
+        [movedToCancelled addObjectsFromArray:self.waitingTasks];
         [self.waitingTasks removeAllObjects];
     }
-    
-    [self.pendingUploadTasks removeAllObjects];
-    
-    [self.uploadQueue setSuspended:NO];
+    if (movedToCancelled.count > 0) {
+        @synchronized (self.cancelledTasks) {
+            [self.cancelledTasks addObjectsFromArray:movedToCancelled];
+        }
+    }
+
+    @synchronized (self.pendingUploadTasks) {
+        [self.pendingUploadTasks removeAllObjects];
+    }
+
+    BOOL shouldResumeUpload = NO;
+    @synchronized (self) {
+        shouldResumeUpload = !self.isPaused && !self.suspendedForErrors;
+    }
+    if (shouldResumeUpload) {
+        [self.uploadQueue setSuspended:NO];
+    }
 
     [self postUploadTaskStatusChangedNotification];
 }
@@ -581,16 +596,28 @@
         [op cancel];
     }
     // Clear ongoing and waiting download task arrays, and move them to cancelledDownloadTasks
+    NSMutableArray<SeafFile *> *movedToCancelled = [NSMutableArray array];
     @synchronized (self.ongoingDownloadTasks) {
-        [self.cancelledDownloadTasks addObjectsFromArray:self.ongoingDownloadTasks];
+        [movedToCancelled addObjectsFromArray:self.ongoingDownloadTasks];
         [self.ongoingDownloadTasks removeAllObjects];
     }
     @synchronized (self.waitingDownloadTasks) {
-        [self.cancelledDownloadTasks addObjectsFromArray:self.waitingDownloadTasks];
+        [movedToCancelled addObjectsFromArray:self.waitingDownloadTasks];
         [self.waitingDownloadTasks removeAllObjects];
     }
-    
-    [self.downloadQueue setSuspended:NO];
+    if (movedToCancelled.count > 0) {
+        @synchronized (self.cancelledDownloadTasks) {
+            [self.cancelledDownloadTasks addObjectsFromArray:movedToCancelled];
+        }
+    }
+
+    BOOL shouldResumeDownload = NO;
+    @synchronized (self) {
+        shouldResumeDownload = !self.isPaused;
+    }
+    if (shouldResumeDownload) {
+        [self.downloadQueue setSuspended:NO];
+    }
 
     [self postDownloadTaskStatusChangedNotification];
 }
@@ -620,11 +647,12 @@
     }
 
     // Remove matching tasks from ongoingTasks and move to cancelledTasks
+    NSMutableArray<SeafUploadFile *> *movedToCancelled = [NSMutableArray array];
     @synchronized (self.ongoingTasks) {
         for (SeafUploadFile *ufile in tasksToCancel) {
             if ([self.ongoingTasks containsObject:ufile]) {
                 [self.ongoingTasks removeObject:ufile];
-                [self.cancelledTasks addObject:ufile];
+                [movedToCancelled addObject:ufile];
             }
         }
     }
@@ -634,8 +662,14 @@
         for (SeafUploadFile *ufile in tasksToCancel) {
             if ([self.waitingTasks containsObject:ufile]) {
                 [self.waitingTasks removeObject:ufile];
-                [self.cancelledTasks addObject:ufile];
+                [movedToCancelled addObject:ufile];
             }
+        }
+    }
+
+    if (movedToCancelled.count > 0) {
+        @synchronized (self.cancelledTasks) {
+            [self.cancelledTasks addObjectsFromArray:movedToCancelled];
         }
     }
     
@@ -648,8 +682,14 @@
             }
         }
     }
-    // Resume the upload queue
-    [self.uploadQueue setSuspended:NO];
+    // Resume the upload queue only if the account is not paused
+    BOOL shouldResumeUpload = NO;
+    @synchronized (self) {
+        shouldResumeUpload = !self.isPaused && !self.suspendedForErrors;
+    }
+    if (shouldResumeUpload) {
+        [self.uploadQueue setSuspended:NO];
+    }
 
     // Notify that upload task status has been updated
     [self postUploadTaskStatusChangedNotification];
@@ -665,12 +705,19 @@
 }
 
 - (void)removeUploadTask:(SeafUploadFile * _Nonnull)ufile {
+    if (!ufile) return;
     for (SeafUploadOperation *op in self.uploadQueue.operations) {
         if ([op.uploadFile isEqual:ufile]) {
+            [self safelyRemoveObserversFromOperation:op];
             [op cancel];
             break;
         }
     }
+    [self removeTask:ufile fromArray:self.pendingUploadTasks];
+    [self removeTask:ufile fromArray:self.pausedUploadTasks];
+    [self removeTask:ufile fromArray:self.waitingTasks];
+    [self removeTask:ufile fromArray:self.ongoingTasks];
+    [self postUploadTaskStatusChangedNotification];
 }
 
 - (void)removeThumbTask:(SeafThumb * _Nonnull)thumb {
@@ -1200,10 +1247,21 @@
     // Retrieve NSHTTPURLResponse from error.userInfo
     NSHTTPURLResponse *response = error.userInfo[AFNetworkingOperationFailingURLResponseErrorKey];
     NSInteger statusCode = response ? response.statusCode : 999; // Default to 999 if response is nil
+    if (!response && [error.domain isEqualToString:SeafResumableErrorDomain]) {
+        NSNumber *httpStatus = error.userInfo[@"HTTPStatus"];
+        if ([httpStatus isKindOfClass:[NSNumber class]] && httpStatus.integerValue > 0) {
+            statusCode = httpStatus.integerValue;
+        }
+    }
     // NSInteger statusCode = response.statusCode;
     Debug(@"[Upload Error] statusCode=%ld, error=%@", (long)statusCode, error);
     BOOL photoBackup = file.uploadFileAutoSync;
     [self recordErrorCode:statusCode photoBackup:photoBackup];
+    if (!response && (statusCode == 443 || statusCode == 507)) {
+        Debug(@"Detected quota error (status %ld) from resumable upload. Pausing upload queue...", (long)statusCode);
+        [self pauseUploadTasksWithCode:statusCode quota:YES photoBackup:photoBackup];
+        return;
+    }
     
     if (!response || ![response isKindOfClass:[NSHTTPURLResponse class]]) {
         Debug(@"Response is nil or invalid. Error Info: %@", error.userInfo);
@@ -1231,17 +1289,18 @@
     // handle further based on the specific error code
     switch (statusCode) {
         case 443: {
-            // Example: If the server returns 443, parse its JSON
+            // Example: If the server returns 443, parse its JSON or plain text
             NSData *errorData = error.userInfo[@"com.alamofire.serialization.response.error.data"];
             if (!errorData) break;
             
             NSDictionary *errorDict = [NSJSONSerialization JSONObjectWithData:errorData
                                                                      options:0
                                                                        error:nil];
-            NSString *errorMsg = errorDict[@"error_msg"];
+            NSString *errorMsg = [errorDict isKindOfClass:[NSDictionary class]] ? errorDict[@"error_msg"] : nil;
+            NSString *rawResponse = errorMsg ? nil : [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding];
             
             // If it's "Out of quota.", immediately pause the queue
-            if ([errorMsg isEqualToString:@"Out of quota."]) {
+            if ([errorMsg isEqualToString:@"Out of quota."] || [rawResponse containsString:@"Out of quota"]) {
                 Debug(@"Detected 'Out of quota.' error. Pausing upload queue...");
                 [self pauseUploadTasksWithCode:statusCode quota:YES photoBackup:photoBackup];
             }

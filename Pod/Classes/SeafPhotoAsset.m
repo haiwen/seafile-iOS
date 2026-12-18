@@ -90,7 +90,7 @@
     } else if ([asset respondsToSelector:NSSelectorFromString(@"cloudAssetGUID")] && [asset valueForKey:@"cloudAssetGUID"] && [name containsString:[asset valueForKey:@"cloudAssetGUID"]]) {
         //name of image from icloud: E5DBF99D-E62F-4E29-BCF9-EBC253E3A1C8.PNG
         NSRange range = [name rangeOfString:@"." options:NSBackwardsSearch];
-        if (range.location > 4) {
+        if (range.location != NSNotFound && range.location > 4) {
             name = [self nameFormat:[name substringFromIndex:range.location-4] creationDate:asset.creationDate];
         }
     }

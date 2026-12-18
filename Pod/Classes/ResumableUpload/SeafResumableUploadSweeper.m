@@ -87,6 +87,21 @@
             }
             return;
         case SeafResumableSweepFinish:
+            if ([r.entry isEqualToString:SeafResumableEntryPhotoBackup]) {
+                if (!connection.isAutoSync || connection.autoSyncRepo.length == 0 || ![r.repoId isEqualToString:connection.autoSyncRepo]) {
+                    if ([store abandonUnclaimedAttempt:r.attemptId expectedState:r.state reason:@"backup-target-changed" now:now]
+                        && r.stagingCommitted) {
+                        NSTimeInterval age = now - r.updatedAt;
+                        [self deleteStagingOf:r connection:connection then:^(BOOL gone) {
+                            if (gone || age > [SeafResumableUploadPolicy recordLifetime]) [store deleteAttempt:r.attemptId];
+                        }];
+                    }
+                    return;
+                }
+                if (connection.photoBackupPaused) {
+                    return;
+                }
+            }
             [self finishRecord:r connection:connection];
             return;
     }

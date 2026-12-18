@@ -231,6 +231,9 @@
 
 - (SeafAccountTaskQueue *)accountQueueForConnection:(SeafConnection *)connection
 {
+    if (!connection || connection.accountIdentifier.length == 0) {
+        return nil;
+    }
     @synchronized(self.accountQueueDict) {
         SeafAccountTaskQueue *accountQueue = [self.accountQueueDict objectForKey:connection.accountIdentifier];
         if (!accountQueue) {
@@ -281,6 +284,7 @@
 }
 
 - (void)removeUploadFileTaskInStorage:(SeafUploadFile *)ufile {
+    if (!ufile || ufile.accountIdentifier.length == 0 || ufile.lpath.length == 0) return;
     NSString *key = [self uploadStorageKey:ufile.accountIdentifier];
     @synchronized(self) {
         NSMutableDictionary *taskStorage = [NSMutableDictionary dictionaryWithDictionary:[SeafStorage.sharedObject objectForKey:key]];
@@ -429,7 +433,9 @@
 - (void)cancelAllUploadTasks:(SeafConnection * _Nonnull)conn {
     SeafAccountTaskQueue *accountQueue = [self accountQueueForConnection:conn];
     [accountQueue cancelAllUploadTasks];
-    [self removeAccountUploadTaskFromStorage:conn.accountIdentifier];
+    if ([Utils isMainApp]) {
+        [self removeAccountUploadTaskFromStorage:conn.accountIdentifier];
+    }
 }
 
 #pragma mark - Helper Methods

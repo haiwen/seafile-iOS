@@ -32,6 +32,8 @@ extern NSInteger const SeafResumableMaxFinalSends;
 /// task again once the extension is gone, so the sweeper finishes its
 /// committed attempts without waiting (plan §4.2, §9).
 extern NSString * const SeafResumableEntryShare;
+/// Entry name of automatic photo backup uploads.
+extern NSString * const SeafResumableEntryPhotoBackup;
 
 typedef NS_ENUM(NSInteger, SeafResumableErrorCode) {
     /// The server refused the upload for good (quota, size, permission, path gone).

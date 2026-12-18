@@ -224,9 +224,15 @@ static NSString * const kAFResponseKey = @"com.alamofire.serialization.response.
         id msg = ((NSDictionary *)responseObject)[@"error"] ?: ((NSDictionary *)responseObject)[@"error_msg"];
         if ([msg isKindOfClass:[NSString class]]) return msg;
     }
-    NSData *data = error.userInfo[kAFResponseDataKey];
-    if ([data isKindOfClass:[NSData class]] && data.length > 0) {
-        return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    // Plain-text 4xx responses under AFJSONResponseSerializer sit inside NSUnderlyingErrorKey.
+    NSError *e = error;
+    for (int depth = 0; e && depth < 3; depth++) {
+        NSData *data = e.userInfo[kAFResponseDataKey];
+        if ([data isKindOfClass:[NSData class]] && data.length > 0) {
+            return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        }
+        id underlying = e.userInfo[NSUnderlyingErrorKey];
+        e = [underlying isKindOfClass:[NSError class]] ? underlying : nil;
     }
     return nil;
 }

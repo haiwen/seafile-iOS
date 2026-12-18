@@ -753,10 +753,14 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
 - (void)setAutoSyncRepo:(NSString *)repoId
 {
-    if (!repoId && [repoId isEqualToString:self.autoSyncRepo]) {
+    NSString *current = self.autoSyncRepo;
+    if (repoId == current || [repoId isEqualToString:current]) {
         return;
     }
     _syncDir = nil;
+    if (_photoBackup) {
+        [_photoBackup resetUploadingArray];
+    }
     [self setAttribute:repoId forKey:@"autoSyncRepo"];
     if (repoId) {
         [self setFirstTimeSync:true];
@@ -1298,7 +1302,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
         NSHTTPURLResponse *resp = (NSHTTPURLResponse *)response;
         if (error) {
             [self showDeserializedError:error];
-            Warning("token=%@, resp=%ld %@, delegate=%@, url=%@, Error: %@", self.token, (long)resp.statusCode, responseObject, self.delegate, url, error);
+            Warning("resp=%ld %@, delegate=%@, url=%@, Error: %@", (long)resp.statusCode, responseObject, self.delegate, url, error);
             failure (request, resp, responseObject, error);
             if (resp.statusCode == HTTP_ERR_UNAUTHORIZED) {
                 [self handleUnauthorizedErrorResponse:resp];

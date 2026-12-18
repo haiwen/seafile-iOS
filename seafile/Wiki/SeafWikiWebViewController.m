@@ -394,11 +394,14 @@ static BOOL SeafIsLoginRedirectURL(NSURL *url)
         // so transitionCoordinator completion is the only reliable timing.
         id<UIViewControllerTransitionCoordinator> tc = self.transitionCoordinator;
         if (tc) {
-            [tc animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            BOOL observing = [tc animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
                 if (!ctx.isCancelled) {
                     [self revealSafariToolbar];
                 }
             }];
+            if (!observing) {
+                [self revealSafariToolbar];
+            }
         } else {
             // No transition (e.g. appeared without animation), show immediately
             [self revealSafariToolbar];
@@ -521,10 +524,11 @@ static BOOL SeafIsLoginRedirectURL(NSURL *url)
 - (void)closeWiki {
     UINavigationController *nav = self.navigationController;
     if ([self isClosingWiki]) return;
-    if (nav ? (nav.topViewController != self || nav.viewControllers.count < 2) : !self.presentingViewController) return;
+    BOOL modalInNav = (nav && nav.viewControllers.count < 2 && nav.presentingViewController != nil);
+    if (nav ? (nav.topViewController != self || (nav.viewControllers.count < 2 && !modalInNav)) : !self.presentingViewController) return;
     self.wikiExitInProgress = YES;
     void (^leave)(void) = ^{
-        if (nav) {
+        if (nav && !modalInNav) {
             if (nav.topViewController == self && [nav popViewControllerAnimated:YES]) return;
             if ([nav.viewControllers containsObject:self]) {
                 self.wikiExitInProgress = NO;
@@ -533,7 +537,8 @@ static BOOL SeafIsLoginRedirectURL(NSURL *url)
                 [self wikiDidLeave];
             }
         } else {
-            [self.presentingViewController dismissViewControllerAnimated:YES completion:^{
+            UIViewController *presenter = modalInNav ? nav.presentingViewController : self.presentingViewController;
+            [presenter dismissViewControllerAnimated:YES completion:^{
                 [self wikiDidLeave];
             }];
         }
@@ -1665,6 +1670,11 @@ static BOOL SeafIsLoginRedirectURL(NSURL *url)
     }
     // A full-screen modal can be in the window while the underlying Wiki isn't.
     if (!presenter.viewIfLoaded.window) return;
+
+    if (!op.fileURL || ![[NSFileManager defaultManager] fileExistsAtPath:op.fileURL.path]) {
+        [self finishDownloadOperation:op outcome:SeafWikiDownloadOutcomeFailed];
+        return;
+    }
 
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[op.fileURL] asCopy:YES];
     picker.delegate = self;

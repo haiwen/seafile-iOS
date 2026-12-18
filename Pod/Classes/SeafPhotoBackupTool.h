@@ -100,4 +100,7 @@
  */
 - (void)resetUploadedPhotos;
 
+/// Clears the pending photo queue and target directory without wiping Realm cache.
+- (void)resetUploadingArray;
+
 @end

@@ -2300,6 +2300,11 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
         completionHandler(nil);
         return progress;
     }
+    NSError *access = [self localAccessError];
+    if (access) {
+        completionHandler(access);
+        return progress;
+    }
     __block NSInteger remaining = itemIdentifiers.count;
     __block BOOL answered = NO;
     NSObject *lock = [NSObject new];
@@ -2325,7 +2330,8 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
 
     for (NSFileProviderItemIdentifier identifier in itemIdentifiers) {
         SeafFPRecord *record = [self.store recordForUUID:[SeafFPIdentifier uuidFromIdentifier:identifier]];
-        SeafFile *file = record.isDir ? nil : [self seafFileForRecord:record];
+        BOOL restricted = !record || record.isDir || [self repositoryAccessError:record.repoId] != nil || self.connection.token.length == 0;
+        SeafFile *file = restricted ? nil : [self seafFileForRecord:record];
         if (!file || ![Utils isServerThumbFile:file.name]) {
             perThumbnailCompletionHandler(identifier, nil, nil);   // no thumbnail for this item
             finishOne();

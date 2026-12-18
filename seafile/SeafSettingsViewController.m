@@ -40,8 +40,9 @@
 static const CGFloat kSettingsCellContentInset = 16.0;
 static const CGFloat kSettingsCellHorizontalSpacing = 12.0;
 static const CGFloat kSettingsHeaderFontSize = 14.0;
-static const CGFloat kSettingsInfoButtonWidth = 32.0;
-static const CGFloat kSettingsInfoButtonGap = 2.0;
+static const CGFloat kSettingsInfoIconPointSize = 15.0;
+static const CGFloat kSettingsInfoButtonWidth = 30.0;
+static const CGFloat kSettingsInfoButtonGap = 0.0;
 static const NSInteger kSettingsInfoButtonTag = 889;
 
 enum {
@@ -504,8 +505,9 @@ enum {
     [self installSettingsSwitchConstraintsIfNeeded];
     [self configureView];
 
+    __weak typeof(self) weakSelf = self;
     SeafDataTaskManager.sharedObject.finishBlock = ^(id<SeafTask>  _Nonnull task) {
-        [self updateSyncInfo];
+        [weakSelf updateSyncInfo];
     };
     
     [SeafNavigationBarStyler applyStandardAppearanceToNavigationController:self.navigationController];
@@ -633,7 +635,11 @@ enum {
 
 // Updates the upload and download tasks information.
 -(void)updateSyncInfo{
-    SeafAccountTaskQueue *accountTaskQueue= [SeafDataTaskManager.sharedObject accountQueueForConnection:self.connection];
+    SeafConnection *connection = self.connection;
+    if (!connection || connection.accountIdentifier.length == 0) {
+        return;
+    }
+    SeafAccountTaskQueue *accountTaskQueue = [SeafDataTaskManager.sharedObject accountQueueForConnection:connection];
     NSUInteger uploadingNum = accountTaskQueue.getOngoingTasks.count;
     NSUInteger downloadingNum = accountTaskQueue.getOngoingDownloadTasks.count;
 
@@ -691,6 +697,9 @@ enum {
 
 - (void)uploadTaskStatusChanged:(NSNotification *)notification {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.connection || self.connection.accountIdentifier.length == 0) {
+            return;
+        }
         // update the number of uploading and downloading
         [self updateSyncInfo];
         [self reloadSectionIfConsistent:SECTION_CAMERA];
@@ -1408,7 +1417,13 @@ static CGFloat SettingsLabelFrames(UILabel *title, UILabel *detail, CGFloat widt
     UIView *content = toggle.superview;
     if (!label || !content || label.superview != content) return;
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    [button setImage:[UIImage systemImageNamed:@"info.circle"] forState:UIControlStateNormal];
+    UIImageSymbolConfiguration *symbolConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:kSettingsInfoIconPointSize
+                                                        weight:UIImageSymbolWeightRegular
+                                                         scale:UIImageSymbolScaleMedium];
+    UIImage *infoImage = [UIImage systemImageNamed:@"info.circle" withConfiguration:symbolConfig];
+    [button setImage:infoImage forState:UIControlStateNormal];
+    [button setPreferredSymbolConfiguration:symbolConfig forImageInState:UIControlStateNormal];
     button.tintColor = [SeafTheme secondaryText];
     button.tag = kSettingsInfoButtonTag;
     NSString *about = NSLocalizedString(@"About", @"Seafile");

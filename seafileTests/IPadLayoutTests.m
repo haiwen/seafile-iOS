@@ -449,6 +449,7 @@ static Class LayoutOfflineSearchDirectoryClass(void) {
     [settings setValue:@YES forKey:@"backupControlRowVisible"];
     [table reloadData];
     [self settle];
+    NSInteger infoButtonCount = 0;
     for (NSInteger section = 0; section < [table numberOfSections]; section++) {
         for (NSInteger row = 0; row < [table numberOfRowsInSection:section]; row++) {
             NSIndexPath *path = [NSIndexPath indexPathForRow:row inSection:section];
@@ -456,17 +457,46 @@ static Class LayoutOfflineSearchDirectoryClass(void) {
             [self settle];
             UITableViewCell *cell = [table cellForRowAtIndexPath:path];
             if (!cell) continue;
+            UILabel *rowLabel = nil;
+            UISwitch *rowSwitch = nil;
+            UIButton *infoButton = nil;
             for (UIView *view in cell.contentView.subviews) {
+                if ([view isKindOfClass:UISwitch.class] && !view.hidden) {
+                    rowSwitch = (id)view;
+                } else if ([view isKindOfClass:UIButton.class] && view.tag == 889) {
+                    infoButton = (id)view;
+                }
                 if (![view isKindOfClass:UILabel.class] || view.hidden || !((UILabel *)view).text.length) continue;
                 UILabel *label = (id)view;
+                rowLabel = label;
                 XCTAssertEqualObjects(label.font, [UIFont systemFontOfSize:17], @"Unexpected font at %@: %@", path, label.text);
                 CGFloat required = [label sizeThatFits:CGSizeMake(label.bounds.size.width, CGFLOAT_MAX)].height;
                 XCTAssertGreaterThanOrEqual(label.bounds.size.height + 1, required, @"Text clipped at %@: %@", path, label.text);
                 XCTAssertGreaterThanOrEqual(CGRectGetMinY(label.frame), -1, @"Text above row %@", path);
                 XCTAssertLessThanOrEqual(CGRectGetMaxY(label.frame), cell.contentView.bounds.size.height + 1, @"Text below row %@: %@", path, label.text);
             }
+            if (infoButton) {
+                infoButtonCount += 1;
+                [cell layoutIfNeeded];
+                XCTAssertEqualWithAccuracy(infoButton.bounds.size.width, 30.0, 0.5, @"Info button width at %@", path);
+                XCTAssertEqualWithAccuracy(infoButton.bounds.size.height, 44.0, 0.5, @"Info button height at %@", path);
+                CGSize imageSize = infoButton.imageView.bounds.size;
+                XCTAssertGreaterThan(imageSize.width, 12.0, @"Info icon too small at %@", path);
+                XCTAssertLessThanOrEqual(imageSize.width, 20.0, @"Info icon too large at %@", path);
+                XCTAssertGreaterThan(imageSize.height, 12.0, @"Info icon too small at %@", path);
+                XCTAssertLessThanOrEqual(imageSize.height, 20.0, @"Info icon too large at %@", path);
+                XCTAssertNotNil(rowLabel, @"Missing label next to info button at %@", path);
+                XCTAssertNotNil(rowSwitch, @"Missing switch next to info button at %@", path);
+                if (rowLabel && rowSwitch) {
+                    XCTAssertGreaterThanOrEqual(CGRectGetMinX(infoButton.frame), CGRectGetMaxX(rowLabel.frame) - 1,
+                                                @"Info button overlaps label at %@", path);
+                    XCTAssertLessThanOrEqual(CGRectGetMaxX(infoButton.frame), CGRectGetMinX(rowSwitch.frame) + 1,
+                                             @"Info button overlaps switch at %@", path);
+                }
+            }
         }
     }
+    XCTAssertEqual(infoButtonCount, 2);
     UILabel *pausedLabel = [settings valueForKey:@"backupPausedLabel"];
     XCTAssertEqualObjects(pausedLabel.font, [UIFont systemFontOfSize:14]);
     [table setContentOffset:CGPointMake(0, -table.adjustedContentInset.top) animated:NO];

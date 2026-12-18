@@ -18,6 +18,7 @@ NSString * const SeafResumableRetryAfterKey = @"SeafResumableRetryAfter";
 NSInteger const SeafResumableMaxFinalSends = 3;
 
 NSString * const SeafResumableEntryShare = @"share";
+NSString * const SeafResumableEntryPhotoBackup = @"photo-backup";
 
 #if DEBUG
 static NSString * const kFaultDefaultsKey = @"SeafResumableFault";
