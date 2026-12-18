@@ -440,6 +440,15 @@
     Debug("Cancel uploadFile: %@", self.model.lpath);
     // The user removed this upload: a resumable attempt is dropped, not kept.
     self.model.userCancelled = YES;
+    SeafConnection *conn = self.udir.connection;
+    NSString *taskId = self.model.taskId;
+    if (taskId.length > 0) {
+        [[SeafResumableUploadStore sharedStore] abandonTaskIds:@[taskId] reason:@"user-cancelled"];
+    }
+    if (conn) {
+        [SeafDataTaskManager.sharedObject removeUploadTask:self forAccount:conn];
+        [SeafDataTaskManager.sharedObject removeUploadFileTaskInStorage:self];
+    }
     if (!self.udir) return;
 
     @synchronized(self) {

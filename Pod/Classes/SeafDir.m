@@ -454,12 +454,19 @@ static BOOL SeafFPResponseHasListing(id JSON);
 - (void)loadContentSuccess:(void (^)(SeafDir *dir))success failure:(void (^)(SeafDir *dir, NSError *error))failure
            requireListing:(BOOL)requireListing
 {
+    [self loadContentSuccess:success failure:failure requireListing:requireListing shouldApplyResponse:nil];
+}
+
+- (void)loadContentSuccess:(void (^)(SeafDir *dir))success failure:(void (^)(SeafDir *dir, NSError *error))failure
+           requireListing:(BOOL)requireListing shouldApplyResponse:(BOOL (^)(void))shouldApply
+{
     // Files app index (main app only): the store's seq before the request
     // lets the indexer tell whether the extension changed the directory
     // while the listing was in flight.
     long long indexStartSeq = [self fp_indexStartSeq];
-    [self.connection sendRequest:self.url
+    [self.connection sendRequest:self.url timeout:DIRECTORY_TIMEOUT
                     success:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON) {
+                        if (shouldApply && !shouldApply()) return;
                         if (requireListing && (!SeafFPResponseHasListing(JSON)
                             || ([@"uptodate" isEqual:JSON] && !self.items))) {
                             if (failure) failure(self, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotParseResponse userInfo:nil]);
@@ -469,7 +476,9 @@ static BOOL SeafFPResponseHasListing(id JSON);
                         self->_uploadItems = nil;
                         [self handleResponse:response json:JSON];
                         if (!self.items || !SeafFPResponseHasListing(JSON)) {
-                            if (failure) failure(self, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotParseResponse userInfo:nil]);
+                            NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotParseResponse userInfo:nil];
+                            if (failure) failure(self, error);
+                            else [self.delegate download:self failed:error];
                             return;
                         }
                         // Also after "Already uptodate": the server confirmed
@@ -479,6 +488,7 @@ static BOOL SeafFPResponseHasListing(id JSON);
                         if (success)  success(self);
                     }
                     failure:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error) {
+                        if (shouldApply && !shouldApply()) return;
                         self.state = SEAF_DENTRY_INIT;
                         [self fp_indexListingForResponse:(self->_items ? @"uptodate" : nil) startSeq:-1];
                         if (failure) failure(self, error);

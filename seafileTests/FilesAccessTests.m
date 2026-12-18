@@ -25,6 +25,8 @@
 - (UITableViewCell *)filesAccessCell;
 - (BOOL)isFilesSyncIndexPath:(NSIndexPath *)path;
 - (void)retryFailedFilesSyncIfVisible:(NSNotification *)notification;
+- (void)updateSyncInfo;
+- (void)uploadTaskStatusChanged:(NSNotification *)notification;
 @end
 
 @interface FilesTestAccount : SeafConnection
@@ -212,5 +214,22 @@
     [self.settings respond:YES];
     XCTAssertFalse(self.account.touchIdEnabled);
     XCTAssertEqual(self.settings.requests, 0U);
+}
+
+- (void)testUploadStatusNotificationWithNilConnectionDoesNotCrash {
+    self.settings.connection = nil;
+    [self.settings updateSyncInfo];
+    [self.settings uploadTaskStatusChanged:[NSNotification notificationWithName:@"SeafUploadTaskStatusChanged" object:nil]];
+    XCTestExpectation *drained = [self expectationWithDescription:@"main queue drained"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [drained fulfill];
+    });
+    [self waitForExpectations:@[drained] timeout:2.0];
+    id taskManagerClass = NSClassFromString(@"SeafDataTaskManager");
+    id sharedManager = [taskManagerClass performSelector:@selector(sharedObject)];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    XCTAssertNil([sharedManager performSelector:@selector(accountQueueForConnection:) withObject:nil]);
+#pragma clang diagnostic pop
 }
 @end

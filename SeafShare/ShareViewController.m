@@ -38,6 +38,7 @@ static inline UIEdgeInsets SeafAccountSeparatorInset(void) {
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) NSLayoutConstraint *tableHeightConstraint;
 @property (nonatomic, strong) UIAlertController *alert;
+@property (nonatomic, strong) SeafConnection *pendingAutoConn;
 /// Hides the account list during the initial auto-push; cleared once pushed or on pop-back.
 @property (nonatomic, assign) BOOL hidingAccountListForAutoPush;
 /// Account chosen during this share session; drives the account list checkmark.
@@ -82,12 +83,10 @@ static inline UIEdgeInsets SeafAccountSeparatorInset(void) {
             autoConn = SeafGlobal.sharedObject.conns.firstObject;
         }
         if (autoConn) {
+            self.pendingAutoConn = autoConn;
             self.hidingAccountListForAutoPush = YES;
             self.headerContainer.hidden = YES;
             self.tableView.hidden = YES;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self pushViewControllerConnIfAllowed:autoConn restoreLastPath:YES];
-            });
         }
     }
 }
@@ -194,6 +193,18 @@ static inline UIEdgeInsets SeafAccountSeparatorInset(void) {
     [self updateTableHeight];
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+
+    // Wait for the host to present the extension before requesting authentication.
+    SeafConnection *conn = self.pendingAutoConn;
+    if (!conn || self.navigationController.topViewController != self) return;
+
+    // Consume the request before authenticating so cancellation or popping back won't retry.
+    self.pendingAutoConn = nil;
+    [self pushViewControllerConnIfAllowed:conn restoreLastPath:YES];
+}
+
 - (void)showNoAccountsAlert {
     if (!_alert) {
         self.alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"There is no account available", @"Seafile") message:nil preferredStyle:UIAlertControllerStyleAlert];
@@ -206,6 +217,7 @@ static inline UIEdgeInsets SeafAccountSeparatorInset(void) {
 }
 
 - (void)cancel:(id)sender {
+    self.pendingAutoConn = nil;
     [self.extensionContext completeRequestReturningItems:self.extensionContext.inputItems completionHandler:nil];
 }
 
@@ -265,8 +277,9 @@ static inline UIEdgeInsets SeafAccountSeparatorInset(void) {
 
 - (void)pushViewControllerConnIfAllowed:(SeafConnection *)conn restoreLastPath:(BOOL)restoreLastPath {
     if (!conn) return;
-    Debug("TouchId for account %@ %@, %d", conn.address, conn.username, conn.touchIdEnabled);
     if (conn.touchIdEnabled) {
+        Info("Local authentication requested: bundle=%@ trigger=%@", NSBundle.mainBundle.bundleIdentifier,
+             restoreLastPath ? @"automatic" : @"manual");
         __weak typeof(self) weakSelf = self;
         [self checkTouchId:^(bool success) {
             if (success) {

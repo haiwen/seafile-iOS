@@ -106,6 +106,25 @@ static SeafRealmManager* instance;
     }];
 }
 
+- (BOOL)updateCachePhotosWithIdentifiers:(NSArray<NSString *> *)identifiers forAccount:(NSString *)account andStatus:(NSString *)status {
+    if (!identifiers.count) return YES;
+    RLMRealm *realm = [RLMRealm defaultRealm];
+    NSError *error = nil;
+    BOOL committed = [realm transactionWithBlock:^{
+        for (NSString *identifier in identifiers) {
+            @autoreleasepool {
+                SeafCachePhoto *photo = [[SeafCachePhoto alloc] init];
+                photo.identifier = identifier;
+                photo.account = account;
+                photo.status = status;
+                [realm addOrUpdateObject:photo];
+            }
+        }
+    } error:&error];
+    if (!committed) Warning("Failed to cache matched photos: %@", error);
+    return committed;
+}
+
 - (NSInteger)numOfCachedPhotosWithStatus:(NSString *)status forAccount:(NSString *)account {
     RLMResults<SeafCachePhoto *> *photos = [SeafCachePhoto objectsWhere:@"status == %@ AND account == %@", status, account];
     Debug("%ld photos whit %@ status in account: %@", photos.count, status, account);

@@ -615,6 +615,36 @@ static int SeafRejectCommit(void *unused)
     return committed && abandoned;
 }
 
+- (BOOL)abandonUnclaimedAttempt:(NSString *)attemptId
+                  expectedState:(SeafResumableState)expectedState
+                         reason:(NSString *)reason
+                            now:(NSTimeInterval)now
+{
+    if (attemptId.length == 0) return NO;
+    __block BOOL abandoned = NO;
+    BOOL committed = [self write:^BOOL{
+        SeafResumableUploadRecord *r = [self selectWhere:@"attempt_id = ?" bind:^(sqlite3_stmt *stmt) {
+            BindText(stmt, 1, attemptId);
+        }].firstObject;
+        if (!r || !r.isActive || r.state != expectedState || [self isLive:r now:now]) return NO;
+        if (r.state == SeafResumableStateFinalPending && r.stagingName.length > 0) {
+            sqlite3_stmt *tomb = [self prepare:@"INSERT OR REPLACE INTO tombstones (account, repo_id, parent_dir, staging_name, check_until) VALUES (?,?,?,?,?)"];
+            if (!tomb) return NO;
+            BindText(tomb, 1, r.account);
+            BindText(tomb, 2, r.repoId);
+            BindText(tomb, 3, r.parentDir);
+            BindText(tomb, 4, r.stagingName);
+            sqlite3_bind_double(tomb, 5, now + 24 * 3600);
+            BOOL tombOk = [self step:tomb] == SQLITE_DONE;
+            sqlite3_finalize(tomb);
+            if (!tombOk) return NO;
+        }
+        abandoned = [self updateState:SeafResumableStateAbandoned reason:reason forAttempt:attemptId];
+        return abandoned;
+    }];
+    return committed && abandoned;
+}
+
 - (void)deleteAttempt:(NSString *)attemptId
 {
     [self write:^BOOL{
@@ -644,12 +674,25 @@ static int SeafRejectCommit(void *unused)
 {
     if (taskIds.count == 0) return;
     [self write:^BOOL{
+        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+        NSTimeInterval checkUntil = now + 24 * 3600;
         for (NSString *taskId in taskIds) {
+            if (taskId.length == 0) continue;
+            sqlite3_stmt *tomb = [self prepare:@"INSERT OR REPLACE INTO tombstones (account, repo_id, parent_dir, staging_name, check_until) "
+                                                "SELECT account, repo_id, parent_dir, staging_name, ? FROM attempts "
+                                                "WHERE task_id = ? AND state = 1 AND length(staging_name) > 0"];
+            if (!tomb) return NO;
+            sqlite3_bind_double(tomb, 1, checkUntil);
+            BindText(tomb, 2, taskId);
+            BOOL tombOk = [self step:tomb] == SQLITE_DONE;
+            sqlite3_finalize(tomb);
+            if (!tombOk) return NO;
+
             sqlite3_stmt *stmt = [self prepare:@"UPDATE attempts SET state = 5, reason = ?, run_token = NULL, updated_at = ? "
                                                 "WHERE task_id = ? AND state IN (0,1,2,3)"];
             if (!stmt) return NO;
             BindText(stmt, 1, reason);
-            sqlite3_bind_double(stmt, 2, [NSDate date].timeIntervalSince1970);
+            sqlite3_bind_double(stmt, 2, now);
             BindText(stmt, 3, taskId);
             BOOL ok = [self step:stmt] == SQLITE_DONE;
             sqlite3_finalize(stmt);

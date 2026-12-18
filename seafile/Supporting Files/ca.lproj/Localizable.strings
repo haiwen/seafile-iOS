@@ -1073,3 +1073,4 @@
 "System" = "System";
 "Light" = "Light";
 "Dark" = "Dark";
+"Refresh failed. Showing cached files. Please try again later." = "No s’ha pogut actualitzar. Es mostren els fitxers de la memòria cau. Torneu-ho a provar més tard.";

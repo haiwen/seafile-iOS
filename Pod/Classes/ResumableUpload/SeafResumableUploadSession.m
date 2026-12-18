@@ -1671,7 +1671,7 @@ static void SeafFaultRewriteSource(NSString *path, long long offset, NSUInteger 
             [self onQueue:^{
                 if ([SeafResumableUploadPolicy isCancellationError:error]) { [self finishCancelled]; return; }
                 if (status >= 200 && status < 300 && [info[@"obj_name"] isKindOfClass:[NSString class]]) {
-                    NSString *fileId = info[@"obj_id"];
+                    NSString *fileId = [info[@"obj_id"] isKindOfClass:[NSString class]] ? info[@"obj_id"] : nil;
                     if (fileId.length > 0 && self->_record.oid.length > 0 && ![fileId isEqualToString:self->_record.oid]) {
                         [self confirmRename];
                         return;

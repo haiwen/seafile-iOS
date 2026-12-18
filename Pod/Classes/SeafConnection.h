@@ -23,6 +23,7 @@
 #define HTTP_ERR_REPO_DOWNLOAD_PASSWORD_EXPIRED  400
 
 #define DEFAULT_TIMEOUT 15
+#define DIRECTORY_TIMEOUT 60
 
 #define LARGE_FILE_SIZE 10*1024*1024
 
@@ -50,6 +51,8 @@ BOOL SeafServerTrustIsValid(SecTrustRef _Nonnull serverTrust);
 
 /// Posted when server info is updated; the object is the SeafConnection.
 extern NSNotificationName const SeafServerInfoUpdatedNotification;
+/// UI only. Preparing the camera directory or scanning must not advance the upload queue.
+extern NSNotificationName const SeafPhotoBackupPreparationChangedNotification;
 
 @protocol SeafLoginDelegate <NSObject>
 /**
@@ -226,6 +229,10 @@ extern NSNotificationName const SeafServerInfoUpdatedNotification;
  * @param failure A block that is called if the request fails, returning the request, response, optional JSON data, and an error.
  */
 - (NSURLSessionDataTask *_Nullable)sendRequest:(NSString * _Nonnull)url
+            success:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nonnull response, id _Nonnull JSON))success
+            failure:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nullable response, id _Nullable JSON, NSError * _Nullable error))failure;
+
+- (NSURLSessionDataTask *_Nullable)sendRequest:(NSString * _Nonnull)url timeout:(NSTimeInterval)timeout
             success:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nonnull response, id _Nonnull JSON))success
             failure:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nullable response, id _Nullable JSON, NSError * _Nullable error))failure;
 

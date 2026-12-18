@@ -748,6 +748,26 @@ static void testPermanentUploadErrors(void)
     // Plain text: JSON parse failure on top, the response underneath.
     NSError *plain = [NSError errorWithDomain:NSCocoaErrorDomain code:3840 userInfo:@{NSUnderlyingErrorKey: AFError(443, @"Out of quota.\n")}];
     CHECK([P isPermanentUploadError:plain], @"plain-text quota");
+    // Plain-text 4xx body extraction must unwrap NSUnderlyingErrorKey too.
+    NSError *plain403 = [NSError errorWithDomain:NSCocoaErrorDomain code:3840
+                                        userInfo:@{NSUnderlyingErrorKey: AFError(403, @"Access token not found.\n")}];
+    NSString *body403 = [P bodyStringFromResponseObject:nil error:plain403];
+    CHECK([body403 containsString:@"Access token not found"], @"unwrapped 403 body");
+    CHECK([P classifyChunkResponseWithStatus:403 body:nil bodyString:body403 error:plain403
+                                     isLast:NO fileSize:1000 stagingName:@".seafile-upload-x"].outcome == SeafResumableChunkTokenExpired,
+          @"wrapped 403 token expired");
+    NSError *plain400Offset = [NSError errorWithDomain:NSCocoaErrorDomain code:3840
+                                              userInfo:@{NSUnderlyingErrorKey: AFError(400, @"Upload offset is invalid.\n")}];
+    NSString *body400 = [P bodyStringFromResponseObject:nil error:plain400Offset];
+    CHECK([P classifyChunkResponseWithStatus:400 body:nil bodyString:body400 error:plain400Offset
+                                     isLast:NO fileSize:1000 stagingName:@".seafile-upload-x"].outcome == SeafResumableChunkOffsetMismatch,
+          @"wrapped 400 offset mismatch");
+    NSError *plain400Dir = [NSError errorWithDomain:NSCocoaErrorDomain code:3840
+                                           userInfo:@{NSUnderlyingErrorKey: AFError(400, @"Parent dir doesn't exist.\n")}];
+    NSString *body400Dir = [P bodyStringFromResponseObject:nil error:plain400Dir];
+    CHECK([P classifyChunkResponseWithStatus:400 body:nil bodyString:body400Dir error:plain400Dir
+                                     isLast:NO fileSize:1000 stagingName:@".seafile-upload-x"].outcome == SeafResumableChunkTerminal,
+          @"wrapped 400 missing parent dir");
     // Worth another try.
     CHECK(![P isPermanentUploadError:AFError(403, @"Access token not found\n")], @"expired upload link");
     CHECK(![P isPermanentUploadError:AFError(520, @"{\"error_msg\": \"Internal error\"}")], @"520 other");
@@ -990,6 +1010,56 @@ static void testPR564StoreFixes(NSString *dir)
     SeafResumableUploadRecord *kept = [a recordWithAttemptId:back.attemptId];
     CHECK(kept.isActive && [kept.runToken isEqualToString:@"run-new"], @"still the new owner's: %@", kept);
     CHECK(![b abandonAttemptIfStillAbandonable:@"no-such-attempt" reason:@"x" now:now], @"missing");
+
+    // abandonTaskIds: on a FinalPending attempt leaves a tombstone so a late commit is cleaned up.
+    SeafResumableUploadRecord *fp = NewRecord(@"fp-abandon", @"fp.bin", @"run-fp");
+    fp.state = SeafResumableStateFinalPending;
+    fp.stagingName = @".seafile-upload-fp";
+    CHECK([a insertAttempt:fp replaced:nil] == SeafResumableClaimGranted, @"insert final pending");
+    [a abandonTaskIds:@[fp.taskId] reason:@"user-cancelled"];
+    SeafResumableUploadRecord *fpAfter = [b recordWithAttemptId:fp.attemptId];
+    CHECK(fpAfter.state == SeafResumableStateAbandoned, @"abandoned by taskId");
+    BOOL foundTombstone = NO;
+    for (NSDictionary *t in [b tombstonesForAccount:fp.account]) {
+        if ([t[@"staging_name"] isEqualToString:fp.stagingName]) foundTombstone = YES;
+    }
+    CHECK(foundTombstone, @"FinalPending abandon creates tombstone");
+
+    // abandonUnclaimedAttempt:expectedState: handles finishable attempts when backup target changed.
+    SeafResumableUploadRecord *fpSweep = NewRecord(@"fp-sweep", @"fps.bin", @"run-dead");
+    fpSweep.state = SeafResumableStateFinalPending;
+    fpSweep.stagingName = @".seafile-upload-fps";
+    CHECK([a insertAttempt:fpSweep replaced:nil] == SeafResumableClaimGranted, @"insert fpSweep");
+    Backdate(path, fpSweep.attemptId, 2 * 86400);
+    NSTimeInterval sweepNow = [NSDate date].timeIntervalSince1970;
+    CHECK([b abandonUnclaimedAttempt:fpSweep.attemptId expectedState:SeafResumableStateFinalPending reason:@"backup-target-changed" now:sweepNow],
+          @"unclaimed FinalPending abandoned on target change");
+    CHECK([a recordWithAttemptId:fpSweep.attemptId].state == SeafResumableStateAbandoned, @"fpSweep state is Abandoned");
+    BOOL foundSweepTomb = NO;
+    for (NSDictionary *t in [b tombstonesForAccount:fpSweep.account]) {
+        if ([t[@"staging_name"] isEqualToString:fpSweep.stagingName]) foundSweepTomb = YES;
+    }
+    CHECK(foundSweepTomb, @"fpSweep abandon creates tombstone");
+
+    SeafResumableUploadRecord *rnSweep = NewRecord(@"rn-sweep", @"rns.bin", @"run-dead");
+    rnSweep.state = SeafResumableStateRenamePending;
+    rnSweep.stagingName = @".seafile-upload-rns";
+    rnSweep.stagingCommitted = YES;
+    CHECK([a insertAttempt:rnSweep replaced:nil] == SeafResumableClaimGranted, @"insert rnSweep");
+    Backdate(path, rnSweep.attemptId, 2 * 86400);
+    CHECK(![b abandonUnclaimedAttempt:rnSweep.attemptId expectedState:SeafResumableStateFinalPending reason:@"backup-target-changed" now:sweepNow],
+          @"state mismatch rejected");
+    CHECK([b abandonUnclaimedAttempt:rnSweep.attemptId expectedState:SeafResumableStateRenamePending reason:@"backup-target-changed" now:sweepNow],
+          @"unclaimed RenamePending abandoned");
+    CHECK([a recordWithAttemptId:rnSweep.attemptId].state == SeafResumableStateAbandoned, @"rnSweep state is Abandoned");
+
+    SeafResumableUploadRecord *liveSweep = NewRecord(@"live-sweep", @"ls.bin", @"run-live");
+    liveSweep.state = SeafResumableStateFinalPending;
+    liveSweep.stagingName = @".seafile-upload-ls";
+    CHECK([a insertAttempt:liveSweep replaced:nil] == SeafResumableClaimGranted, @"insert liveSweep");
+    CHECK(![b abandonUnclaimedAttempt:liveSweep.attemptId expectedState:SeafResumableStateFinalPending reason:@"backup-target-changed" now:[NSDate date].timeIntervalSince1970],
+          @"live attempt is not abandoned");
+    CHECK([a recordWithAttemptId:liveSweep.attemptId].state == SeafResumableStateFinalPending, @"liveSweep remains FinalPending");
 }
 
 int main(int argc, const char *argv[])

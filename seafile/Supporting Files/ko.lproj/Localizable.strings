@@ -1073,3 +1073,4 @@
 "System" = "System";
 "Light" = "Light";
 "Dark" = "Dark";
+"Refresh failed. Showing cached files. Please try again later." = "새로 고침에 실패했습니다. 캐시된 파일을 표시합니다. 나중에 다시 시도하세요.";

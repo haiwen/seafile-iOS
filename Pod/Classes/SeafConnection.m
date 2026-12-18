@@ -35,6 +35,7 @@ enum {
 };
 
 NSNotificationName const SeafServerInfoUpdatedNotification = @"SeafServerInfoUpdated";
+NSNotificationName const SeafPhotoBackupPreparationChangedNotification = @"SeafPhotoBackupPreparationChanged";
 
 #define CAMERA_UPLOADS_DIR @"Camera Uploads"
 
@@ -123,9 +124,11 @@ static AFHTTPRequestSerializer <AFURLRequestSerialization> * _requestSerializer;
 
 // The camera upload folder could not be resolved (library gone, folder cannot
 // be created): the periodic check asks again, each time after a longer wait
-// (SeafRetryBackoff). Guarded by @synchronized(self).
+// (SeafRetryBackoff). Guarded by the backup tool's scan generation monitor.
 @property (nonatomic, assign) NSUInteger syncDirCheckFailures;
 @property (nonatomic, strong, nullable) NSDate *syncDirCheckNotBefore;
+@property (nonatomic, strong, nullable) NSObject *syncDirCheckToken;
+@property (nonatomic, assign) NSUInteger syncDirCheckGeneration;
 // The last round of library password refreshes a 400 response started.
 @property (nonatomic, strong, nullable) NSDate *lastBadRequestPasswordRefresh;
 
@@ -603,7 +606,11 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 - (void)setPhotoBackupPaused:(BOOL)photoBackupPaused
 {
     if (self.photoBackupPaused == photoBackupPaused) return;
-    [SeafStorage.sharedObject setObject:@(photoBackupPaused) forKey:[self photoBackupPausedKey]];
+    @synchronized (self.photoBackup) {
+        [SeafStorage.sharedObject setObject:@(photoBackupPaused) forKey:[self photoBackupPausedKey]];
+        // Invalidate immediately, even when resume is tapped before the queued pause runs.
+        if (photoBackupPaused) _syncDirCheckToken = nil;
+    }
     // Apply each transition off the main thread so scanStartLock never stalls UI switches.
     dispatch_async([SeafConnection autoSyncQueue], ^{
         if (photoBackupPaused) {
@@ -753,13 +760,20 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
 - (void)setAutoSyncRepo:(NSString *)repoId
 {
-    if (!repoId && [repoId isEqualToString:self.autoSyncRepo]) {
+    NSString *current = self.autoSyncRepo;
+    if (repoId == current || [repoId isEqualToString:current]) {
         return;
     }
-    _syncDir = nil;
-    [self setAttribute:repoId forKey:@"autoSyncRepo"];
-    if (repoId) {
-        [self setFirstTimeSync:true];
+    [_photoBackup resetUploadingArray];
+    @synchronized (_photoBackup) {
+        _syncDir = nil;
+        _syncDirCheckToken = nil;
+        _syncDirCheckNotBefore = nil;
+        _syncDirCheckFailures = 0;
+        [self setAttribute:repoId forKey:@"autoSyncRepo"];
+        if (repoId) {
+            [self setFirstTimeSync:true];
+        }
     }
 }
 
@@ -1287,7 +1301,20 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
                  success:(void (^)(NSURLRequest *request, NSHTTPURLResponse *response, id JSON))success
                  failure:(void (^)(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error))failure
 {
+    return [self sendRequestAsync:url method:method form:form timeout:DEFAULT_TIMEOUT success:success failure:failure];
+}
+
+- (NSURLSessionDataTask *)sendRequestAsync:(NSString *)url method:(NSString *)method form:(NSString *)form
+                 timeout:(NSTimeInterval)timeout
+                 success:(void (^)(NSURLRequest *request, NSHTTPURLResponse *response, id JSON))success
+                 failure:(void (^)(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error))failure
+{
     NSURLRequest *request = [self buildRequest:url method:method form:form];
+    if (timeout != DEFAULT_TIMEOUT) {
+        NSMutableURLRequest *customRequest = [request mutableCopy];
+        customRequest.timeoutInterval = timeout;
+        request = customRequest;
+    }
     Debug("Request: %@", request.URL);
 
     NSURLSessionDataTask *task = [self.sessionMgr dataTaskWithRequest:request uploadProgress:^(NSProgress * _Nonnull uploadProgress) {
@@ -1298,8 +1325,8 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
         NSHTTPURLResponse *resp = (NSHTTPURLResponse *)response;
         if (error) {
             [self showDeserializedError:error];
-            Warning("token=%@, resp=%ld %@, delegate=%@, url=%@, Error: %@", self.token, (long)resp.statusCode, responseObject, self.delegate, url, error);
-            failure (request, resp, responseObject, error);
+            Warning("resp=%ld %@, delegate=%@, url=%@, Error: %@", (long)resp.statusCode, responseObject, self.delegate, url, error);
+            if (failure) failure(request, resp, responseObject, error);
             if (resp.statusCode == HTTP_ERR_UNAUTHORIZED) {
                 [self handleUnauthorizedErrorResponse:resp];
             } else if (resp.statusCode == HTTP_ERR_OPERATION_FAILED && [responseObject isKindOfClass:[NSDictionary class]]) {
@@ -1312,7 +1339,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
                 [self refreshRepoPasswordsAfterBadRequest];
             }
         } else {
-            success(request, resp, responseObject);
+            if (success) success(request, resp, responseObject);
         }
     }];
     [task resume];
@@ -1347,6 +1374,13 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
             failure:(void (^)(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error))failure
 {
     return [self sendRequestAsync:url method:@"GET" form:nil success:success failure:failure];
+}
+
+- (NSURLSessionDataTask *)sendRequest:(NSString *)url timeout:(NSTimeInterval)timeout
+            success:(void (^)(NSURLRequest *request, NSHTTPURLResponse *response, id JSON))success
+            failure:(void (^)(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error))failure
+{
+    return [self sendRequestAsync:url method:@"GET" form:nil timeout:timeout success:success failure:failure];
 }
 
 - (void)sendOptions:(NSString *)url
@@ -1693,7 +1727,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
 
 - (void)checkSyncDst:(SeafDir *)dir
 {
-    @synchronized(self) {
+    @synchronized(self.photoBackup) {
         if (_syncDir && [_syncDir.repoId isEqualToString:dir.repoId] && [_syncDir.path isEqualToString:dir.path])
             _syncDir = dir;
     }
@@ -1708,111 +1742,101 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
     return self.photoBackup.inCheckPhotos;
 }
 
-- (void)updateUploadDir:(SeafDir *)dir
+// The backup tool increments its generation under @synchronized(backup). Use
+// the same short critical section to claim a check and to apply its result.
+// Never hold it across network calls, queue cancellation, or scanStartLock.
+- (void)checkPhotosUploadDirForRetry:(BOOL)retry
 {
-    if (!_inAutoSync || self.photoBackupPaused) {
-        return;
-    }
-    // Stopping the backup (pause, or auto sync turned off) resets the backup tool's
-    // syncDir but not ours, so comparing only against _syncDir would skip the
-    // assignment on resume and pickPhotosForUpload would bail out on a nil dir.
-    BOOL changed = !_syncDir || !_photoBackup.syncDir
-        || ![_syncDir.repoId isEqualToString:dir.repoId] || ![_syncDir.path isEqualToString:dir.path];
-    if (changed) {
-        _syncDir = dir;
-        _photoBackup.syncDir = dir;
-    }
-    Debug("%ld photos remain, syncdir: %@ %@", (long)self.photoBackup.photosArray.count, _syncDir.repoId, _syncDir.name);
-    
-    // Start photo sync directly
-    [self checkPhotos:true];
-}
+    SeafPhotoBackupTool *backup = self.photoBackup;
+    NSString *repoId;
+    NSUInteger generation;
+    NSObject *token = [NSObject new];
+    BOOL requireListing;
+    @synchronized (backup) {
+        repoId = self.autoSyncRepo;
+        if (!backup || !_inAutoSync || !self.isAutoSync || self.photoBackupPaused || !repoId.length) return;
+        generation = backup.currentScanGeneration;
+        if (_syncDirCheckToken && _syncDirCheckGeneration == generation) return;
+        if (retry && (![self photoBackupNeedsUploadDir] || _syncDirCheckNotBefore.timeIntervalSinceNow > 0)) return;
 
-- (void)checkPhotosUploadDir:(CompletionBlock)handler
-{
-    // In flight: the periodic check (-photosDidChange:) does not start a
-    // second one until this one has reported back or a tick has passed.
-    @synchronized (self) {
-        NSDate *tick = [NSDate dateWithTimeIntervalSinceNow:SeafRetryBackoffBase];
-        if (!self.syncDirCheckNotBefore || [self.syncDirCheckNotBefore compare:tick] == NSOrderedAscending) {
-            self.syncDirCheckNotBefore = tick;
-        }
+        _syncDirCheckToken = token;
+        _syncDirCheckGeneration = generation;
+        requireListing = self.firstTimeSync;
     }
+    [[NSNotificationCenter defaultCenter] postNotificationName:SeafPhotoBackupPreparationChangedNotification object:self];
 
-    CompletionBlock completionHandler = ^(BOOL success, NSError * _Nullable error){
-        if (!success) {
-            self.syncDir = nil;
-            self.photoBackup.syncDir = nil;
+    BOOL (^isCurrent)(void) = ^BOOL{
+        @synchronized (backup) {
+            return self->_syncDirCheckToken == token && self.photoBackup == backup &&
+                backup.currentScanGeneration == generation && self.inAutoSync && self.isAutoSync &&
+                !self.photoBackupPaused && [repoId isEqualToString:self.autoSyncRepo];
         }
-        @synchronized (self) {
-            if (success || SeafRetryErrorIsNetworkOnly(error)) {
-                // Resolved, or the network did not answer: the latter says
-                // nothing about the folder, the next periodic check asks again.
+    };
+    void (^finish)(SeafDir *, BOOL, NSError *) = ^(SeafDir *dir, BOOL listed, NSError *error) {
+        @synchronized (backup) {
+            if (!isCurrent()) return;
+            self->_syncDirCheckToken = nil;
+            // Only an incremental scan can fall back to the local upload records.
+            BOOL ready = [dir.repoId isEqualToString:repoId] &&
+                (listed || (!requireListing && !self.firstTimeSync));
+            if (!ready) {
+                self->_syncDir = nil;
+                backup.syncDir = nil;
+            }
+            if (ready || SeafRetryErrorIsNetworkOnly(error)) {
                 self.syncDirCheckFailures = 0;
                 self.syncDirCheckNotBefore = nil;
             } else {
-                // The library is gone or the folder cannot be created: it
-                // fails the same way next time, so the periodic check waits
-                // longer after every failure (see -photosDidChange:).
                 self.syncDirCheckFailures += 1;
                 self.syncDirCheckNotBefore = [NSDate dateWithTimeIntervalSinceNow:SeafRetryBackoffDelay(self.syncDirCheckFailures)];
             }
+            if (ready) {
+                // A fresh first scan must use the object whose server index was loaded.
+                if (requireListing || !self->_syncDir || !backup.syncDir ||
+                    ![self->_syncDir.repoId isEqualToString:repoId] || ![self->_syncDir.path isEqualToString:dir.path]) {
+                    self->_syncDir = dir;
+                    backup.syncDir = dir;
+                }
+                [self checkPhotos:YES];
+            }
         }
-        if (handler) {
-            handler(success, error);
-        }
+        [[NSNotificationCenter defaultCenter] postNotificationName:SeafPhotoBackupPreparationChangedNotification object:self];
     };
 
-    [self checkMakeUploadDirectory:self.autoSyncRepo subdir:CAMERA_UPLOADS_DIR completion:^(SeafDir *uploaddir, NSError * _Nullable error) {
+    [self checkMakeUploadDirectory:repoId subdir:CAMERA_UPLOADS_DIR completion:^(SeafDir *uploaddir, NSError *error) {
         if (!uploaddir) {
             Warning("Failed to create camera sync folder: %@", error);
-            completionHandler(false, error);
-        } else {
-            // Load content to build serverFileIndex for Live Photo detection
-            [uploaddir loadContentSuccess:^(SeafDir *dir) {
-                [self updateUploadDir:uploaddir];
-                completionHandler(true, nil);
-            } failure:^(SeafDir *dir, NSError *error) {
-                Warning("Failed to get uploaddir items: %@", error);
-                [self updateUploadDir:uploaddir];
-                completionHandler(true, nil);
-            }];
+            finish(nil, NO, error);
+            return;
         }
+        if (!isCurrent()) return;
+        [uploaddir loadContentSuccess:^(SeafDir *dir) {
+            finish(dir, YES, nil);
+        } failure:^(SeafDir *dir, NSError *error) {
+            Warning("Failed to get uploaddir items: %@", error);
+            finish(uploaddir, NO, error);
+        } requireListing:requireListing shouldApplyResponse:isCurrent];
     }];
 }
 
 - (BOOL)photoBackupNeedsUploadDir
 {
-    return _inAutoSync && !_syncDir;
+    @synchronized (self.photoBackup) {
+        return _inAutoSync && (!_syncDir || !_photoBackup.syncDir);
+    }
 }
 
 - (void)photosDidChange:(NSNotification *)note
 {
-    if (!_inAutoSync)
-        return;
-    Debug("photos changed %d for server %@, current: %u, _syncDir:%@", _inAutoSync, _address, (unsigned)self.photoBackup.photosArray.count, _syncDir);
-
-    if (!_syncDir) {
-        // Reached from the account queue's 30 s timer while photos are
-        // queued. A library that was deleted or a folder that cannot be
-        // created fails the same way every time: -checkPhotosUploadDir:
-        // makes each attempt wait longer than the one before. Until this
-        // one reports back, the next tick does not start another.
-        @synchronized (self) {
-            if (self.syncDirCheckNotBefore && [self.syncDirCheckNotBefore timeIntervalSinceNow] > 0) {
-                return;
-            }
-            self.syncDirCheckNotBefore = [NSDate dateWithTimeIntervalSinceNow:SeafRetryBackoffBase];
+    @synchronized (self.photoBackup) {
+        if (!_inAutoSync || self.photoBackupPaused) return;
+        if (_syncDirCheckToken && _syncDirCheckGeneration == self.photoBackup.currentScanGeneration) return;
+        if (![self photoBackupNeedsUploadDir]) {
+            [self checkPhotos:[note.userInfo[@"force"] boolValue]];
+            return;
         }
-        Warning("Sync dir not exists, create.");
-        [self checkPhotosUploadDir:nil];
-    } else {
-        BOOL force = false;
-        if (note) {
-            force = [[note.userInfo valueForKey:@"force"] boolValue];
-        }
-        [self checkPhotos:force];
     }
+    [self checkPhotosUploadDirForRetry:YES];
 }
 
 - (void)checkAutoSync
@@ -1857,13 +1881,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
     self.photoBackup.inAutoSync = _inAutoSync;
     if (_inAutoSync) {
         Debug("start auto sync, check photos for server %@", _address);
-        [self checkPhotosUploadDir:^(BOOL success, NSError * _Nullable error) {
-            if (error) {
-                
-            } else {
-                
-            }
-        }];
+        [self checkPhotosUploadDirForRetry:NO];
     } else {
         SeafAccountTaskQueue *accountTaskQueue = [SeafDataTaskManager.sharedObject accountQueueForConnection:self];
         [accountTaskQueue postUploadTaskStatusChangedNotification];

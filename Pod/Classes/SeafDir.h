@@ -116,6 +116,10 @@ typedef NSString * _Nullable (^SeafDirNameLookup)(NSString * _Nonnull name);
 /// Require a directory listing or a server confirmation of already loaded items.
 - (void)loadContentSuccess:(void (^)(SeafDir *dir))success failure:(void (^)(SeafDir *dir, NSError *error))failure
            requireListing:(BOOL)requireListing;
+/// Discard superseded responses before they change the shared directory or its indexes.
+- (void)loadContentSuccess:(void (^ _Nullable)(SeafDir * _Nonnull dir))success
+                  failure:(void (^ _Nullable)(SeafDir * _Nonnull dir, NSError * _Nonnull error))failure
+           requireListing:(BOOL)requireListing shouldApplyResponse:(BOOL (^ _Nullable)(void))shouldApply;
 
 /**
  * Checks if a given name already exists in the directory's items.

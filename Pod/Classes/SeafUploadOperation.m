@@ -346,7 +346,7 @@
 
 - (NSString *)resumableEntryName
 {
-    if (self.uploadFile.uploadFileAutoSync) return @"photo-backup";
+    if (self.uploadFile.uploadFileAutoSync) return SeafResumableEntryPhotoBackup;
     if (![Utils isMainApp]) {
         // Nothing runs a share-extension task again, so its attempts are finished by the sweeper (plan §9).
         NSDictionary *extension = [NSBundle mainBundle].infoDictionary[@"NSExtension"];

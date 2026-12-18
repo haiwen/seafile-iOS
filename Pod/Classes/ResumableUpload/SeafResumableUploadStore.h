@@ -96,6 +96,13 @@ typedef NS_ENUM(NSInteger, SeafResumableClaim) {
 /// transaction, and abandoned only if it still should be at `now` (nobody took
 /// it, moved it on or touched it since the sweeper looked).
 - (BOOL)abandonAttemptIfStillAbandonable:(NSString *)attemptId reason:(nullable NSString *)reason now:(NSTimeInterval)now;
+/// Abandons an active, unclaimed attempt whose state still matches `expectedState`
+/// (e.g. when a photo backup target changed before the sweeper finished it).
+/// Adds a tombstone if the attempt was in FinalPending.
+- (BOOL)abandonUnclaimedAttempt:(NSString *)attemptId
+                  expectedState:(SeafResumableState)expectedState
+                         reason:(nullable NSString *)reason
+                            now:(NSTimeInterval)now;
 - (void)deleteAttempt:(NSString *)attemptId;
 
 /// The task layer has persisted the task's completion: drop its receipts.

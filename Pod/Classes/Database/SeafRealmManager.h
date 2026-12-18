@@ -18,6 +18,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)updateCachePhotoWithIdentifier:(NSString *)identifier forAccount:(NSString *)account andStatus:(NSString *)status;
 
+/// Identifiers are the same account-prefixed keys used for individual uploads.
+- (BOOL)updateCachePhotosWithIdentifiers:(NSArray<NSString *> *)identifiers forAccount:(NSString *)account andStatus:(NSString *)status;
+
 - (NSInteger)numOfCachedPhotosWithStatus:(NSString *)status forAccount:(NSString *)account;
 
 - (NSInteger)numOfCachedPhotosWhithAccount:(NSString *)account;

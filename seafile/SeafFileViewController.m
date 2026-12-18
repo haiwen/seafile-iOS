@@ -494,7 +494,6 @@ static BOOL SeafEntriesMatchForPreview(id entry, id previewItem)
 
 /// Template glyph sizing; the system owns bar item placement.
 static const CGFloat kNavBarIconGlyphSize = 20.0;
-static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 
 - (UIImage *)navBarTemplateImageNamed:(NSString *)imageName {
     UIImage *img = [[UIImage imageNamed:imageName] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
@@ -517,7 +516,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 
 - (UIImage *)navBarIconImageNamed:(NSString *)imageName {
     if ([self usesGlassSidebarChrome]) {
-        NSString *symbol = @{@"fileNav_search": @"magnifyingglass", @"more": @"ellipsis"}[imageName];
+        NSString *symbol = @{@"fileNav_search": @"magnifyingglass", @"nav_more": @"ellipsis"}[imageName];
         UIImage *image = symbol ? [UIImage systemImageNamed:symbol] : nil;
         if (image) return image;
     }
@@ -532,13 +531,10 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 }
 
 - (UIImage *)viewModeBarButtonSymbol {
-    NSString *name = self.gridModeEnabled ? @"list.bullet" : @"square.grid.2x2";
     if ([self usesGlassSidebarChrome]) {
-        return [UIImage systemImageNamed:name];
+        return [UIImage systemImageNamed:self.gridModeEnabled ? @"list.bullet" : @"square.grid.2x2"];
     }
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:kNavBarViewModeGlyphSize
-                                                                                          weight:UIImageSymbolWeightRegular];
-    return [UIImage systemImageNamed:name withConfiguration:config];
+    return [self navBarTemplateImageNamed:self.gridModeEnabled ? @"nav_list_view" : @"nav_grid_view"];
 }
 
 - (UIBarButtonItem *)makeViewModeBarButtonItem {
@@ -555,6 +551,21 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
         ? NSLocalizedString(@"Switch to List View", @"Seafile")
         : NSLocalizedString(@"Switch to Grid View", @"Seafile");
     self.viewModeItem.accessibilityLabel = self.viewModeItem.title;
+}
+
+// Inset Search and More equally with or without the view-mode button between them.
+- (void)updateDirectoryBarIconInsets {
+    if (@available(iOS 26.0, *)) {
+        if (!self.searchItem || [self usesGlassSidebarChrome]) return;
+
+        CGFloat inset = [self hasVerticalBar] ? 0.0 : 3.0;
+        if (self.traitCollection.layoutDirection == UITraitEnvironmentLayoutDirectionRightToLeft) {
+            inset = -inset;
+        }
+        if (self.editItem.imageInsets.left == inset) return;
+        self.editItem.imageInsets = UIEdgeInsetsMake(0, inset, 0, -inset);
+        self.searchItem.imageInsets = UIEdgeInsetsMake(0, -inset, 0, inset);
+    }
 }
 
 - (void)toggleViewMode:(id)sender {
@@ -795,7 +806,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
     // lets long titles appear centered before shifting to fit the buttons.
     self.doneItem = [SeafNavigationBarStyler createCloseButtonWithTarget:self action:@selector(editDone:)];
     self.doneItem.accessibilityIdentifier = @"directory_exit_selection_button";
-    self.editItem = [self makeNavBarIconItemWithImageName:@"more" action:@selector(editSheet:)];
+    self.editItem = [self makeNavBarIconItemWithImageName:@"nav_more" action:@selector(editSheet:)];
     if ([self usesGlassSidebarChrome]) {
         // A system menu (Liquid Glass, symbols) instead of the custom action sheet.
         self.editItem.target = nil;
@@ -839,6 +850,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
         [items addObject:self.searchItem];
     }
     self.rightItems = items;
+    [self updateDirectoryBarIconInsets];
 
     _selectNoneItem = [[SeafEditNavRightItem alloc] initWithTitle:NSLocalizedString(@"Select All", @"Seafile") imageName:@"ic_checkbox_unchecked" target:self action:@selector(selectAll:)];
 
@@ -918,6 +930,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 
 - (void)viewWillLayoutSubviews {
     [super viewWillLayoutSubviews];
+    [self updateDirectoryBarIconInsets];
     [self.loadingView updatePosition];
 }
 
@@ -1625,6 +1638,8 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
         });
     }
 
+    // Rebuild the photo browser from the same fresh listing as the file rows.
+    _allItems = nil;
     [self initSeafPhotos];
     for (SeafUploadFile *file in _directory.uploadFiles) {
         file.delegate = self;
@@ -3694,8 +3709,12 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 if (!_directory.hasCache) {
                     [self dismissLoadingView];
                     [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to load files", @"Seafile")];
-                } else
+                } else if (self.viewIfLoaded.window &&
+                           !([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled)) {
+                    [SVProgressHUD showInfoWithStatus:NSLocalizedString(@"Refresh failed. Showing cached files. Please try again later.", @"Seafile")];
+                } else {
                     [SVProgressHUD dismiss];
+                }
                 break;
             case STATE_MKLIB:
                 [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to create library", @"Seafile")];
