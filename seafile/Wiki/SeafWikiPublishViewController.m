@@ -15,6 +15,16 @@
 
 static NSString * const kWikiPublishFitDetentId = @"wikiPublishFit";
 static NSString * const kAlamofireErrorDataKey  = @"com.alamofire.serialization.response.error.data";
+static NSTimeInterval const kPublishInfoRetryDelay = 3.0;
+
+typedef NS_ENUM(NSUInteger, SeafPublishInfoState) {
+    SeafPublishInfoIdle,
+    SeafPublishInfoLoading,
+    SeafPublishInfoSlow,
+    SeafPublishInfoReady,
+    SeafPublishInfoFailed,
+    SeafPublishInfoUnavailable,
+};
 
 static UIColor *SeafPublishDynamicColor(UIColor *light, UIColor *dark)
 {
@@ -72,6 +82,7 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 
 @property (nonatomic, strong) SeafWikiInfo *wiki;
 @property (nonatomic, strong) SeafConnection *connection;
+@property (nonatomic, copy) NSString *accountIdentifier;
 
 @property (nonatomic, strong) UIView *headerView;
 @property (nonatomic, strong) UILabel *titleLabel;
@@ -103,7 +114,14 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 @property (nonatomic, strong) UIStackView *footerStackView;
 @property (nonatomic, strong) UIButton *secondaryButton;
 @property (nonatomic, strong) UIButton *primaryButton;
+@property (nonatomic, strong) UIButton *loadStatusButton;
 
+@property (nonatomic, assign) SeafPublishInfoState publishInfoState;
+@property (nonatomic, strong) NSURLSessionDataTask *publishInfoTask;
+@property (nonatomic, assign) NSUInteger publishInfoGeneration;
+@property (nonatomic, assign) CFTimeInterval publishInfoStartedAt;
+@property (nonatomic, assign) BOOL hasAppeared;
+@property (nonatomic, assign) BOOL hasAutoFocused;
 @property (nonatomic, assign) BOOL isSubmitting;
 @property (nonatomic, assign) BOOL hasUserEditedSuffix;
 @property (nonatomic, assign) BOOL hasUserToggledSEO;
@@ -118,6 +136,7 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
     if (self = [super initWithNibName:nil bundle:nil]) {
         _wiki = wiki;
         _connection = connection;
+        _accountIdentifier = [connection.accountIdentifier copy];
         [self configurePresentation];
     }
     return self;
@@ -125,6 +144,7 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 
 - (void)dealloc
 {
+    [_publishInfoTask cancel];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -230,22 +250,37 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
     tap.cancelsTouchesInView = NO;
     [self.view addGestureRecognizer:tap];
 
-    [self refreshUIAnimatedDetents:NO];
-    [self fetchLatestPublishInfoSilently];
+    [self loadPublishInfo];
 }
 
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
-    // Let UIKit finish the sheet transition before requesting keyboard focus.
+    self.hasAppeared = YES;
+    // Resume an interrupted load if the user abandoned a swipe to dismiss.
+    if (self.publishInfoState == SeafPublishInfoIdle) [self loadPublishInfo];
+    [self autoFocusIfReady];
+}
+
+- (void)viewWillDisappear:(BOOL)animated
+{
+    [super viewWillDisappear:animated];
+    self.hasAppeared = NO;
+    [self cancelPublishInfoLoad];
+}
+
+- (void)autoFocusIfReady
+{
+    if (!self.hasAppeared || self.hasAutoFocused || ![self canEditPublishInfo]) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.viewIfLoaded.window && !self.isBeingDismissed) [self focusSuffixField];
+        if (!self.hasAppeared || self.hasAutoFocused || !self.viewIfLoaded.window || self.isBeingDismissed) return;
+        [self focusSuffixField];
     });
 }
 
 - (void)focusSuffixField
 {
-    if (!self.isSubmitting) [self.suffixTextField becomeFirstResponder];
+    if ([self canEditPublishInfo]) [self.suffixTextField becomeFirstResponder];
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch
@@ -536,6 +571,11 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
     _footerStackView.axis = UILayoutConstraintAxisVertical;
     _footerStackView.spacing = 6;
     [_footerView addSubview:_footerStackView];
+    // Keep the footer's measured height while neither action is available.
+    _loadStatusButton = [UIButton buttonWithConfiguration:[UIButtonConfiguration plainButtonConfiguration] primaryAction:nil];
+    _loadStatusButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_loadStatusButton addTarget:self action:@selector(loadPublishInfo) forControlEvents:UIControlEventTouchUpInside];
+    [_footerView addSubview:_loadStatusButton];
     [self.view addSubview:_footerView];
 }
 
@@ -577,6 +617,10 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
         [_footerStackView.leadingAnchor constraintEqualToAnchor:_footerView.leadingAnchor constant:20],
         [_footerStackView.trailingAnchor constraintEqualToAnchor:_footerView.trailingAnchor constant:-20],
         [_footerStackView.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor constant:-8],
+        [_loadStatusButton.leadingAnchor constraintEqualToAnchor:_footerStackView.leadingAnchor],
+        [_loadStatusButton.trailingAnchor constraintEqualToAnchor:_footerStackView.trailingAnchor],
+        [_loadStatusButton.centerYAnchor constraintEqualToAnchor:_footerStackView.centerYAnchor],
+        [_loadStatusButton.heightAnchor constraintGreaterThanOrEqualToConstant:44],
         [_primaryButton.heightAnchor constraintGreaterThanOrEqualToConstant:50],
         [_secondaryButton.heightAnchor constraintGreaterThanOrEqualToConstant:44],
     ]];
@@ -591,6 +635,57 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 }
 
 #pragma mark - State & UI Refresh
+
+- (BOOL)isLoadingPublishInfo
+{
+    return self.publishInfoState == SeafPublishInfoLoading || self.publishInfoState == SeafPublishInfoSlow;
+}
+
+- (BOOL)canEditPublishInfo
+{
+    return self.publishInfoState == SeafPublishInfoReady && !self.isSubmitting &&
+           [self.accountIdentifier isEqualToString:self.connection.accountIdentifier];
+}
+
+- (void)updateLoadStatus
+{
+    BOOL ready = self.publishInfoState == SeafPublishInfoReady;
+    BOOL replacingRetry = ready && self.loadStatusButton.enabled && !self.loadStatusButton.hidden;
+    self.loadStatusButton.hidden = ready;
+    UIButtonConfiguration *config = self.loadStatusButton.configuration;
+    config.showsActivityIndicator = [self isLoadingPublishInfo];
+    if (ready) {
+        self.loadStatusButton.enabled = NO;
+        self.loadStatusButton.configuration = config;
+        if (replacingRetry) {
+            // The retry target overlaps both actions. Ignore touches until the new buttons are visible.
+            self.footerStackView.userInteractionEnabled = NO;
+            [UIView animateWithDuration:0.2 animations:^{
+                self.footerStackView.alpha = 1;
+            } completion:^(BOOL finished) {
+                self.footerStackView.userInteractionEnabled = YES;
+            }];
+        } else {
+            self.footerStackView.alpha = 1;
+        }
+        return;
+    }
+
+    self.footerStackView.alpha = 0;
+    BOOL slow = self.publishInfoState == SeafPublishInfoSlow;
+    BOOL retry = slow || self.publishInfoState == SeafPublishInfoFailed;
+    config.imagePadding = 8;
+    config.baseForegroundColor = retry ? [SeafTheme accentOrange] : [SeafTheme secondaryText];
+    if (slow) {
+        config.title = NSLocalizedString(@"Retry", @"Seafile");
+    } else if ([self isLoadingPublishInfo]) {
+        config.title = NSLocalizedString(@"Loading...", @"Seafile");
+    } else {
+        config.title = retry ? NSLocalizedString(@"Load failed, tap to retry", @"Seafile") : NSLocalizedString(@"Load failed", @"Seafile");
+    }
+    self.loadStatusButton.configuration = config;
+    self.loadStatusButton.enabled = retry;
+}
 
 - (void)refreshUIAnimatedDetents:(BOOL)animatedDetents
 {
@@ -613,6 +708,7 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
     [self.secondaryButton setTitle:published ? NSLocalizedString(@"Unpublish", @"Seafile") : NSLocalizedString(@"Cancel", @"Seafile") forState:UIControlStateNormal];
     [self.secondaryButton setTitleColor:published ? UIColor.systemRedColor : [SeafTheme primaryText] forState:UIControlStateNormal];
     [self.primaryButton setTitle:published ? NSLocalizedString(@"Republish", @"Seafile") : NSLocalizedString(@"Submit", @"Seafile") forState:UIControlStateNormal];
+    [self updateLoadStatus];
     [self updateActionStates];
     if (animatedDetents && (seoVisibilityChanged || publishedRowChanged)) {
         [self invalidateSheetDetentsIfNeeded];
@@ -637,7 +733,7 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 {
     NSString *suffix = [self trimmedSuffix];
     BOOL hasText = (suffix.length > 0);
-    BOOL interactive = !self.isSubmitting;
+    BOOL interactive = [self canEditPublishInfo];
     self.characterCountLabel.text = [NSString stringWithFormat:@"%lu / 30", (unsigned long)suffix.length];
     if (hasText) [self showRequiredURLMessage:NO];
     // Seahub allows copying the URL prefix even before a suffix is entered.
@@ -650,7 +746,7 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
     self.secondaryButton.enabled = interactive;
     self.secondaryButton.alpha = interactive ? 1.0 : 0.5;
     self.viewButton.enabled = interactive;
-    self.closeButton.enabled = interactive;
+    self.closeButton.enabled = !self.isSubmitting;
     self.suffixTextField.enabled = interactive;
     self.seoSwitch.enabled = interactive;
     self.modalInPresentation = self.isSubmitting;
@@ -713,6 +809,7 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 
 - (void)textFieldDidBeginEditing:(UITextField *)textField
 {
+    self.hasAutoFocused = YES;
     [self updateURLCardBorder];
 }
 
@@ -742,11 +839,16 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 
 - (void)closeButtonTapped:(id)sender
 {
+    if (self.isSubmitting) return;
+    [self cancelPublishInfoLoad];
+    // A close tap is final even if UIKit hasn't delivered viewDidAppear: yet.
+    self.publishInfoState = SeafPublishInfoUnavailable;
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)viewButtonTapped:(id)sender
 {
+    if (![self canEditPublishInfo]) return;
     NSString *publicUrl = [self.wiki resolvedPublicUrlWithServerAddress:self.connection.address];
     if (publicUrl.length == 0) return;
 
@@ -762,14 +864,14 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 
 - (void)copyButtonTapped:(id)sender
 {
-    if (self.isSubmitting) return;
+    if (![self canEditPublishInfo]) return;
     [UIPasteboard generalPasteboard].string = [self.prefixLabel.text stringByAppendingString:[self trimmedSuffix]];
     [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Link copied", @"Seafile")];
 }
 
 - (void)secondaryButtonTapped:(id)sender
 {
-    if (self.isSubmitting) return;
+    if (![self canEditPublishInfo]) return;
     if (self.wiki.isPublished) {
         [self executeUnpublishRequest];
     } else {
@@ -784,39 +886,107 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 
 #pragma mark - Networking
 
-- (void)fetchLatestPublishInfoSilently
+- (void)cancelPublishInfoLoad
 {
-    if (self.wiki.wikiId.length == 0 || !self.connection) return;
+    if (![self isLoadingPublishInfo]) return;
+    self.publishInfoState = SeafPublishInfoIdle;
+    [self.publishInfoTask cancel];
+    self.publishInfoTask = nil;
+}
+
+- (void)loadPublishInfo
+{
+    if (self.publishInfoState == SeafPublishInfoSlow) [self cancelPublishInfoLoad];
+    if (self.publishInfoState != SeafPublishInfoIdle && self.publishInfoState != SeafPublishInfoFailed) return;
+    if (self.wiki.wikiId.length == 0 || ![self.accountIdentifier isEqualToString:self.connection.accountIdentifier]) {
+        self.publishInfoState = SeafPublishInfoUnavailable;
+        [self refreshUIAnimatedDetents:NO];
+        return;
+    }
+    self.publishInfoState = SeafPublishInfoLoading;
+    [self refreshUIAnimatedDetents:NO];
+
+    NSUInteger generation = ++self.publishInfoGeneration;
+    self.publishInfoStartedAt = CACurrentMediaTime();
     NSString *url = [NSString stringWithFormat:@"%@/wiki2/%@/publish/", API_URL_V21, self.wiki.wikiId];
     __weak typeof(self) weakSelf = self;
-    [self.connection sendRequest:url
-                         success:^(NSURLRequest *req, NSHTTPURLResponse *resp, id JSON) {
+    self.publishInfoTask = [self.connection sendRequest:url success:^(NSURLRequest *req, NSHTTPURLResponse *resp, id JSON) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || ![JSON isKindOfClass:[NSDictionary class]]) return;
-            if (strongSelf.isSubmitting || strongSelf.hasUserEditedSuffix || strongSelf.hasUserToggledSEO) return;
-
-            NSDictionary *dict = (NSDictionary *)JSON;
-            id sr = dict[@"enable_server_render"];
-            BOOL hasSR = (sr != nil && ![sr isKindOfClass:[NSNull class]]);
-            if (hasSR) {
-                strongSelf.wiki.supportsServerRender = YES;
-            }
-            NSString *suffix = [dict[@"publish_url"] isKindOfClass:[NSString class]] ? dict[@"publish_url"] : nil;
-            BOOL enableSR = hasSR ? [sr boolValue] : strongSelf.wiki.enableServerRender;
-            [strongSelf.wiki updatePublishStateWithSuffix:suffix
-                                       enableServerRender:enableSR
-                                            serverAddress:strongSelf.connection.address];
-            [strongSelf refreshUIAnimatedDetents:YES];
+            [weakSelf finishPublishInfoLoad:generation response:resp JSON:JSON];
         });
     } failure:^(NSURLRequest *req, NSHTTPURLResponse *resp, id JSON, NSError *err) {
-        // Older servers or transient failures silently fall back to list metadata.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf finishPublishInfoLoad:generation response:resp JSON:nil];
+        });
     }];
+    // Offer retry without discarding a slow, otherwise valid response.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kPublishInfoRetryDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf.publishInfoGeneration != generation || strongSelf.publishInfoState != SeafPublishInfoLoading) return;
+        strongSelf.publishInfoState = SeafPublishInfoSlow;
+        [strongSelf updateLoadStatus];
+    });
+}
+
+- (void)finishPublishInfoLoad:(NSUInteger)generation response:(NSHTTPURLResponse *)response JSON:(id)JSON
+{
+    // Only the first completion of the current attempt may mutate the shared wiki.
+    if (![self isLoadingPublishInfo] || self.publishInfoGeneration != generation) return;
+    self.publishInfoTask = nil;
+    BOOL sameAccount = [self.accountIdentifier isEqualToString:self.connection.accountIdentifier];
+    BOOL loaded = sameAccount && [self applyPublishInfo:JSON];
+    if (!sameAccount) {
+        self.publishInfoState = SeafPublishInfoUnavailable;
+    } else if (loaded || [self supportsWriteOnlyPublishEndpoint:response]) {
+        self.publishInfoState = SeafPublishInfoReady;
+    } else {
+        BOOL denied = response.statusCode == 401 || response.statusCode == 403;
+        self.publishInfoState = denied ? SeafPublishInfoUnavailable : SeafPublishInfoFailed;
+    }
+    [self refreshUIAnimatedDetents:YES];
+    if (loaded && self.onPublishInfoLoaded) {
+        self.onPublishInfoLoaded(self.wiki, self.publishInfoStartedAt);
+    }
+    [self autoFocusIfReady];
+}
+
+- (BOOL)supportsWriteOnlyPublishEndpoint:(NSHTTPURLResponse *)response
+{
+    // Only trust cached metadata when the endpoint explicitly allows writes
+    // without GET. A 404 can also mean the wiki no longer exists.
+    if (response.statusCode != 405) return NO;
+    NSString *allow = [response valueForHTTPHeaderField:@"Allow"];
+    NSArray *methods = [allow.uppercaseString componentsSeparatedByCharactersInSet:
+                        [NSCharacterSet characterSetWithCharactersInString:@", \t"]];
+    return [methods containsObject:@"POST"] && [methods containsObject:@"DELETE"] && ![methods containsObject:@"GET"];
+}
+
+- (BOOL)applyPublishInfo:(id)JSON
+{
+    if (![JSON isKindOfClass:NSDictionary.class]) return NO;
+    NSString *suffix = JSON[@"publish_url"];
+    // An empty string explicitly means unpublished. A missing or invalid key does not.
+    if (![suffix isKindOfClass:NSString.class]) return NO;
+    if (suffix.length && ![suffix stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
+        return NO;
+    }
+    id render = JSON[@"enable_server_render"];
+    BOOL hasRender = render && render != NSNull.null;
+    if ([render isKindOfClass:NSString.class]) render = [render lowercaseString];
+    if (hasRender && ![@[@YES, @NO, @"true", @"false", @"1", @"0"] containsObject:render]) return NO;
+
+    // Merge the server state even when the form contains a draft. The UI refresh
+    // protects each edited field independently.
+    if (hasRender) self.wiki.supportsServerRender = YES;
+    [self.wiki updatePublishStateWithSuffix:suffix
+                        enableServerRender:hasRender ? [render boolValue] : self.wiki.enableServerRender
+                             serverAddress:self.connection.address];
+    return YES;
 }
 
 - (void)submitPublishRequest
 {
-    if (self.isSubmitting || self.wiki.wikiId.length == 0) return;
+    if (![self canEditPublishInfo] || self.wiki.wikiId.length == 0) return;
     NSString *suffix = [self trimmedSuffix];
     // Return can reach this path while Submit is disabled. All other validation
     // belongs to the server, including length, allowed characters and uniqueness.
@@ -862,7 +1032,7 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
                                        enableServerRender:finalSR
                                             serverAddress:strongSelf.connection.address];
 
-            // Keep the sheet locked through dismissal so a late GET can't undo the save.
+            // Keep the sheet locked through dismissal to prevent a second submission.
             [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Wiki published", @"Seafile")];
             if (strongSelf.onPublishStateChanged) {
                 strongSelf.onPublishStateChanged(strongSelf.wiki);
@@ -892,7 +1062,7 @@ NSString *SeafWikiPublishErrorMessage(id _Nullable JSON, NSError * _Nullable err
 
 - (void)executeUnpublishRequest
 {
-    if (!self.wiki.isPublished || self.isSubmitting || self.wiki.wikiId.length == 0) return;
+    if (![self canEditPublishInfo] || !self.wiki.isPublished || self.wiki.wikiId.length == 0) return;
 
     [self dismissKeyboard];
     self.isSubmitting = YES;

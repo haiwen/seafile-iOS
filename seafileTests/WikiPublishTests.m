@@ -25,10 +25,16 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
 
 // SeafWikiPublishViewController
 - (instancetype)initWithWiki:(id)wiki connection:(id)connection;
+- (void)setOnPublishInfoLoaded:(void (^)(id wiki, CFTimeInterval startedAt))handler;
 - (void)setOnPublishStateChanged:(void (^)(id wiki))handler;
 - (void)setOnViewPublishedWiki:(void (^)(id wiki, NSString *publicUrl))handler;
 + (NSString *)errorMessageFromJSON:(id)JSON error:(NSError *)error fallback:(NSString *)fallback;
 + (NSString *)publishFormBodyWithSuffix:(NSString *)suffix supportsServerRender:(BOOL)supportsServerRender enableServerRender:(BOOL)enableServerRender;
+
+// SeafWikiViewController
+- (void)loadData;
+- (void)processWiki1:(NSDictionary *)wiki1JSON wiki2:(NSDictionary *)wiki2JSON;
+- (void)presentPublishSheetForWiki:(id)wiki;
 
 // SeafWikiCell
 - (void)configureWithWiki:(id)wiki;
@@ -42,13 +48,29 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
 @property (nonatomic, copy) NSString *form;
 @property (nonatomic, copy) WikiPublishRequestSuccess success;
 @property (nonatomic, copy) WikiPublishRequestFailure failure;
+@property (nonatomic, assign) BOOL cancelled;
+- (void)failWithStatus:(NSInteger)status headers:(NSDictionary *)headers;
 @end
 
 @implementation WikiPublishRecordedRequest
+
+- (void)cancel
+{
+    self.cancelled = YES;
+}
+
+- (void)failWithStatus:(NSInteger)status headers:(NSDictionary *)headers
+{
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:[NSURL URLWithString:@"https://example.com"]
+                                                             statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+    self.failure(nil, response, nil, nil);
+}
+
 @end
 
 @interface WikiPublishTestConnection : NSObject
 @property (nonatomic, copy) NSString *address;
+@property (nonatomic, copy) NSString *accountIdentifier;
 @property (nonatomic, strong) NSMutableArray<WikiPublishRecordedRequest *> *requests;
 @end
 
@@ -58,6 +80,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
 {
     if (self = [super init]) {
         _address = [address copy];
+        _accountIdentifier = [address stringByAppendingString:@"/test"];
         _requests = [NSMutableArray array];
     }
     return self;
@@ -73,7 +96,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     req.success = success;
     req.failure = failure;
     [self.requests addObject:req];
-    return nil;
+    return req;
 }
 
 - (id)sendPost:(NSString *)url
@@ -192,6 +215,15 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     return [[vcCls alloc] initWithWiki:wiki connection:conn];
 }
 
+- (void)completeLoadFor:(UIViewController *)vc connection:(WikiPublishTestConnection *)conn info:(NSDictionary *)info
+{
+    WikiPublishRecordedRequest *request = [conn requestsWithMethod:@"GET"].lastObject;
+    XCTAssertNotNil(request);
+    if (request.success) request.success(nil, nil, info);
+    UITextField *field = [vc valueForKey:@"suffixTextField"];
+    XCTAssertTrue([self waitFor:^BOOL{ return field.enabled; } timeout:1]);
+}
+
 #pragma mark - Model Tests
 
 - (void)testWikiInfoParsesSuffixAndServerRenderFlags
@@ -222,6 +254,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     XCTAssertTrue([published isPublished]);
     UIViewController *liveSheet = [self makePublishVCWithWiki:published connection:conn];
     [liveSheet loadViewIfNeeded];
+    [self completeLoadFor:liveSheet connection:conn info:@{@"publish_url": @"team-wiki"}];
     XCTAssertEqualObjects(((UIButton *)[liveSheet valueForKey:@"primaryButton"]).currentTitle,
                           NSLocalizedString(@"Republish", @"Seafile"));
 
@@ -233,6 +266,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     XCTAssertNil([unpublished resolvedPublicUrlWithServerAddress:conn.address]);
     UIViewController *draftSheet = [self makePublishVCWithWiki:unpublished connection:conn];
     [draftSheet loadViewIfNeeded];
+    [self completeLoadFor:draftSheet connection:conn info:@{@"publish_url": @""}];
     XCTAssertEqualObjects(((UITextField *)[draftSheet valueForKey:@"suffixTextField"]).text, @"");
     XCTAssertEqualObjects(((UIButton *)[draftSheet valueForKey:@"secondaryButton"]).currentTitle,
                           NSLocalizedString(@"Cancel", @"Seafile"));
@@ -315,6 +349,240 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     XCTAssertEqualObjects(withoutSR, @"publish_url=my-wiki-01");
 }
 
+#pragma mark - Publish info loading
+
+- (void)testInitialLoadBlocksActionsAndFocusUntilPublishedStateIsConfirmed
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    id wiki = [self makeWikiWithJSON:@{@"id": @"stale", @"is_published": @NO}];
+    UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+    [self.hostVC presentViewController:vc animated:NO completion:nil];
+    [self spin:0.05];
+    UITextField *field = [vc valueForKey:@"suffixTextField"];
+    UIButton *primary = [vc valueForKey:@"primaryButton"];
+    UIButton *secondary = [vc valueForKey:@"secondaryButton"];
+    UIButton *status = [vc valueForKey:@"loadStatusButton"];
+    XCTAssertTrue(status.configuration.showsActivityIndicator);
+    [self attachView:self.window name:@"wiki-publish-loading"];
+    XCTAssertFalse(field.isFirstResponder);
+    XCTAssertFalse(vc.modalInPresentation);
+    XCTAssertTrue(((UIButton *)[vc valueForKey:@"closeButton"]).enabled);
+    for (NSString *key in @[@"suffixTextField", @"seoSwitch", @"urlCopyButton", @"viewButton", @"primaryButton", @"secondaryButton"]) {
+        XCTAssertFalse(((UIControl *)[vc valueForKey:key]).enabled, @"%@", key);
+    }
+    field.text = @"stale-text";
+    [field.delegate textFieldShouldReturn:field];
+    [primary sendActionsForControlEvents:UIControlEventTouchUpInside];
+    [secondary sendActionsForControlEvents:UIControlEventTouchUpInside];
+    XCTAssertEqual(conn.requests.count, 1);
+    XCTAssertFalse(vc.isBeingDismissed);
+
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"published-elsewhere", @"enable_server_render": @YES}];
+    XCTAssertTrue(status.hidden);
+    XCTAssertTrue([self waitFor:^BOOL{ return field.isFirstResponder; } timeout:1.5]);
+    XCTAssertEqualObjects(field.text, @"published-elsewhere");
+    XCTAssertEqualObjects(primary.currentTitle, NSLocalizedString(@"Republish", @"Seafile"));
+    XCTAssertEqualObjects(secondary.currentTitle, NSLocalizedString(@"Unpublish", @"Seafile"));
+    XCTAssertTrue(secondary.enabled);
+    XCTAssertEqual([conn requestsWithMethod:@"DELETE"].count, 0);
+    [secondary sendActionsForControlEvents:UIControlEventTouchUpInside];
+    WikiPublishRecordedRequest *deletion = [conn requestsWithMethod:@"DELETE"].firstObject;
+    XCTAssertNotNil(deletion);
+    if (deletion.success) deletion.success(nil, nil, @{@"success": @YES});
+    XCTAssertTrue([self waitFor:^BOOL{ return !self.hostVC.presentedViewController; } timeout:2]);
+}
+
+- (void)testDetailsMergeSEOCapabilityWithoutOverwritingDraftAndPostTheVisibleValues
+{
+    for (NSNumber *enabled in @[@NO, @YES]) {
+        WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+        id wiki = [self makeWikiWithJSON:@{@"id": @"seo"}];
+        UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+        [vc loadViewIfNeeded];
+        UITextField *field = [vc valueForKey:@"suffixTextField"];
+        UIView *container = [vc valueForKey:@"seoContainer"];
+        UISwitch *seo = [vc valueForKey:@"seoSwitch"];
+        XCTAssertTrue(container.hidden);
+        // Inject a draft directly to exercise the merge independently of the loading lock.
+        field.text = @"my-draft";
+        [field sendActionsForControlEvents:UIControlEventEditingChanged];
+        [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"server-value", @"enable_server_render": enabled}];
+        XCTAssertTrue([wiki supportsServerRender]);
+        XCTAssertEqualObjects([wiki publicUrlSuffix], @"server-value");
+        XCTAssertEqualObjects(field.text, @"my-draft");
+        XCTAssertFalse(container.hidden);
+        XCTAssertEqual(seo.on, enabled.boolValue);
+        [field.delegate textFieldShouldReturn:field];
+        WikiPublishRecordedRequest *post = [conn requestsWithMethod:@"POST"].firstObject;
+        XCTAssertEqualObjects(post.form, enabled.boolValue ? @"publish_url=my-draft&enable_server_render=true" :
+                                                           @"publish_url=my-draft&enable_server_render=false");
+        if (post.success) post.success(nil, nil, @{@"publish_url": @"my-draft", @"enable_server_render": enabled});
+        XCTAssertTrue([self waitFor:^BOOL{ return [[wiki publicUrlSuffix] isEqual:@"my-draft"]; } timeout:1]);
+    }
+}
+
+- (void)testCloseCancelsGETAndIgnoresCompletionDuringDismissal
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    id wiki = [self makeWikiWithJSON:@{@"id": @"close", @"public_url_suffix": @"original"}];
+    UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+    [vc setOnPublishInfoLoaded:^(id changed, CFTimeInterval startedAt) { XCTFail(@"Closed sheet must not update the list"); }];
+    [self.hostVC presentViewController:vc animated:NO completion:nil];
+    WikiPublishRecordedRequest *get = conn.requests.firstObject;
+    XCTAssertEqual(conn.requests.count, 1);
+    [[vc valueForKey:@"closeButton"] sendActionsForControlEvents:UIControlEventTouchUpInside];
+    XCTAssertTrue(get.cancelled);
+    get.success(nil, nil, @{@"publish_url": @"", @"enable_server_render": @NO});
+    XCTAssertTrue([self waitFor:^BOOL{ return !self.hostVC.presentedViewController; } timeout:2]);
+    XCTAssertEqualObjects([wiki publicUrlSuffix], @"original");
+    XCTAssertEqual(conn.requests.count, 1, @"Unexpected requests: %@", [conn.requests valueForKey:@"method"]);
+}
+
+- (void)testInterruptedDismissalRestartsOnlyTheCancelledLoad
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    id wiki = [self makeWikiWithJSON:@{@"id": @"swipe"}];
+    UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+    [self.hostVC presentViewController:vc animated:NO completion:nil];
+    XCTAssertTrue([self waitFor:^BOOL{ return vc.view.window != nil; } timeout:1]);
+    WikiPublishRecordedRequest *first = conn.requests.firstObject;
+    [vc beginAppearanceTransition:NO animated:NO];
+    [vc endAppearanceTransition];
+    XCTAssertTrue(first.cancelled);
+    [vc beginAppearanceTransition:YES animated:NO];
+    [vc endAppearanceTransition];
+    XCTAssertEqual([conn requestsWithMethod:@"GET"].count, 2);
+    first.success(nil, nil, @{@"publish_url": @"stale"});
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"current"}];
+    XCTAssertEqualObjects([wiki publicUrlSuffix], @"current");
+}
+
+- (void)testSlowGETStillUnlocksTheFormWithoutRetry
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    id wiki = [self makeWikiWithJSON:@{@"id": @"slow"}];
+    UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+    [self.hostVC presentViewController:vc animated:NO completion:nil];
+    UIButton *status = [vc valueForKey:@"loadStatusButton"];
+    XCTAssertTrue([self waitFor:^BOOL{ return status.enabled; } timeout:5]);
+    XCTAssertFalse(((UITextField *)[vc valueForKey:@"suffixTextField"]).enabled);
+    XCTAssertFalse(conn.requests.firstObject.cancelled);
+    UIView *actions = [vc valueForKey:@"footerStackView"];
+    __block BOOL blockedDuringTransition = NO;
+    [vc setOnPublishInfoLoaded:^(id changed, CFTimeInterval startedAt) {
+        blockedDuringTransition = !actions.userInteractionEnabled;
+    }];
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"confirmed", @"enable_server_render": @YES}];
+    XCTAssertTrue(status.hidden);
+    XCTAssertFalse(status.enabled);
+    XCTAssertFalse(status.configuration.showsActivityIndicator);
+    XCTAssertTrue(blockedDuringTransition);
+    XCTAssertTrue([self waitFor:^BOOL{ return actions.userInteractionEnabled; } timeout:1]);
+    XCTAssertEqualObjects([wiki publicUrlSuffix], @"confirmed");
+    XCTAssertTrue(((UISwitch *)[vc valueForKey:@"seoSwitch"]).on);
+    XCTAssertEqual(conn.requests.count, 1);
+}
+
+- (void)testRetryCancelsSlowGETAndIgnoresPreviousResponse
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    id wiki = [self makeWikiWithJSON:@{@"id": @"retry", @"public_url_suffix": @"cached", @"enable_server_render": @YES}];
+    UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+    [self.hostVC presentViewController:vc animated:NO completion:nil];
+    UIButton *status = [vc valueForKey:@"loadStatusButton"];
+    WikiPublishRecordedRequest *first = conn.requests.firstObject;
+    XCTAssertTrue([self waitFor:^BOOL{ return status.enabled; } timeout:5]);
+    XCTAssertFalse(first.cancelled);
+    XCTAssertTrue(status.configuration.showsActivityIndicator);
+    [self attachView:self.window name:@"wiki-publish-retry"];
+    [[vc valueForKey:@"secondaryButton"] sendActionsForControlEvents:UIControlEventTouchUpInside];
+    [[vc valueForKey:@"primaryButton"] sendActionsForControlEvents:UIControlEventTouchUpInside];
+    XCTAssertEqual(conn.requests.count, 1);
+    [status sendActionsForControlEvents:UIControlEventTouchUpInside];
+    XCTAssertTrue(first.cancelled);
+    XCTAssertEqual([conn requestsWithMethod:@"GET"].count, 2);
+    first.failure(nil, nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]);
+    first.success(nil, nil, @{@"publish_url": @""});
+    [self spin:0.05];
+    XCTAssertEqualObjects([wiki publicUrlSuffix], @"cached");
+    XCTAssertFalse(((UIButton *)[vc valueForKey:@"secondaryButton"]).enabled);
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"fresh", @"enable_server_render": @NO}];
+    XCTAssertEqualObjects([wiki publicUrlSuffix], @"fresh");
+    XCTAssertFalse([wiki enableServerRender]);
+    XCTAssertTrue(((UIButton *)[vc valueForKey:@"secondaryButton"]).enabled);
+}
+
+- (void)testDetailsUpdateUneditedURLWhilePreservingSEOChoiceBeforePresentation
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    id wiki = [self makeWikiWithJSON:@{@"id": @"edit", @"public_url_suffix": @"cached", @"enable_server_render": @NO}];
+    UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+    [vc loadViewIfNeeded];
+    UISwitch *seo = [vc valueForKey:@"seoSwitch"];
+    seo.on = YES;
+    [seo sendActionsForControlEvents:UIControlEventValueChanged];
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"updated", @"enable_server_render": @NO}];
+    UITextField *field = [vc valueForKey:@"suffixTextField"];
+    XCTAssertEqualObjects(field.text, @"updated");
+    XCTAssertFalse([wiki enableServerRender]);
+    XCTAssertTrue(seo.on);
+    XCTAssertFalse(field.isFirstResponder);
+    [self.hostVC presentViewController:vc animated:NO completion:nil];
+    XCTAssertTrue([self waitFor:^BOOL{ return field.isFirstResponder; } timeout:1.5]);
+    [field resignFirstResponder];
+    [vc beginAppearanceTransition:NO animated:NO];
+    [vc endAppearanceTransition];
+    [vc beginAppearanceTransition:YES animated:NO];
+    [vc endAppearanceTransition];
+    [self spin:0.05];
+    XCTAssertFalse(field.isFirstResponder);
+}
+
+- (void)testInvalidResponseAndHTTPFailuresCannotUnlockCachedPublishActions
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    id wiki = [self makeWikiWithJSON:@{@"id": @"bad", @"public_url_suffix": @"cached"}];
+    UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+    [vc loadViewIfNeeded];
+    UIButton *retry = [vc valueForKey:@"loadStatusButton"];
+    for (id result in @[@[], @{}, @{@"publish_url": NSNull.null}, @{@"publish_url": @"   "},
+                        @{@"publish_url": @"", @"enable_server_render": @[]}, @{@"publish_url": @"", @"enable_server_render": @"bad"},
+                        @404, @405, @503]) {
+        WikiPublishRecordedRequest *get = conn.requests.lastObject;
+        if ([result isKindOfClass:NSNumber.class]) [get failWithStatus:[result integerValue] headers:nil];
+        else get.success(nil, nil, result);
+        XCTAssertTrue([self waitFor:^BOOL{ return retry.enabled; } timeout:1]);
+        XCTAssertEqualObjects([wiki publicUrlSuffix], @"cached");
+        XCTAssertFalse(((UIButton *)[vc valueForKey:@"secondaryButton"]).enabled);
+        XCTAssertFalse(((UIButton *)[vc valueForKey:@"primaryButton"]).enabled);
+        [retry sendActionsForControlEvents:UIControlEventTouchUpInside];
+    }
+    // Only a server explicitly offering writes without GET can use list metadata.
+    [conn.requests.lastObject failWithStatus:405 headers:@{@"Allow": @"POST, DELETE, OPTIONS"}];
+    UIButton *primary = [vc valueForKey:@"primaryButton"];
+    XCTAssertTrue([self waitFor:^BOOL{ return primary.enabled; } timeout:1]);
+    XCTAssertEqualObjects(primary.currentTitle, NSLocalizedString(@"Republish", @"Seafile"));
+    XCTAssertTrue(((UIView *)[vc valueForKey:@"seoContainer"]).hidden);
+}
+
+- (void)testMissingContextAndPermissionFailuresLeaveOnlyCloseAvailable
+{
+    for (NSNumber *code in @[@0, @401, @403]) {
+        WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+        id wiki = [self makeWikiWithJSON:@{@"id": code.integerValue ? @"denied" : @"", @"public_url_suffix": @"cached"}];
+        UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+        [vc loadViewIfNeeded];
+        if (code.integerValue) [conn.requests.firstObject failWithStatus:code.integerValue headers:nil];
+        else XCTAssertEqual(conn.requests.count, 0);
+        UIButton *status = [vc valueForKey:@"loadStatusButton"];
+        XCTAssertTrue([self waitFor:^BOOL{ return !status.configuration.showsActivityIndicator; } timeout:1]);
+        XCTAssertFalse(status.enabled);
+        XCTAssertTrue(((UIButton *)[vc valueForKey:@"closeButton"]).enabled);
+        XCTAssertFalse(((UIButton *)[vc valueForKey:@"primaryButton"]).enabled);
+        XCTAssertFalse(((UIButton *)[vc valueForKey:@"secondaryButton"]).enabled);
+    }
+}
+
 #pragma mark - Publish VC UI & Flow Tests
 
 - (void)testUnpublishedAndPublishedUIStatesAndEmptyInputGating
@@ -329,6 +597,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     }];
     UIViewController *vc1 = [self makePublishVCWithWiki:unpublishedWiki connection:conn];
     [vc1 loadViewIfNeeded];
+    [self completeLoadFor:vc1 connection:conn info:@{@"publish_url": @"", @"enable_server_render": @NO}];
 
     UIButton *viewBtn1 = [vc1 valueForKey:@"viewButton"];
     UIButton *copyBtn1 = [vc1 valueForKey:@"urlCopyButton"];
@@ -372,6 +641,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     }];
     UIViewController *vc2 = [self makePublishVCWithWiki:publishedNoSEO connection:conn];
     [vc2 loadViewIfNeeded];
+    [self completeLoadFor:vc2 connection:conn info:@{@"publish_url": @"live-wiki"}];
 
     UIButton *viewBtn2 = [vc2 valueForKey:@"viewButton"];
     UIButton *secondaryBtn2 = [vc2 valueForKey:@"secondaryButton"];
@@ -406,6 +676,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     id wiki = [self makeWikiWithJSON:@{@"id": @"hints", @"type": @"mine", @"is_published": @NO}];
     UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
     [vc loadViewIfNeeded];
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @""}];
     UITextField *field = [vc valueForKey:@"suffixTextField"];
     UILabel *tip = [vc valueForKey:@"urlTipLabel"];
     UILabel *count = [vc valueForKey:@"characterCountLabel"];
@@ -434,6 +705,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     id wiki = [self makeWikiWithJSON:@{@"id": @"return", @"is_published": @NO, @"enable_server_render": @NO}];
     UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
     [vc loadViewIfNeeded];
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"", @"enable_server_render": @NO}];
     UITextField *field = [vc valueForKey:@"suffixTextField"];
     UILabel *required = [vc valueForKey:@"urlRequiredLabel"];
     UISwitch *seo = [vc valueForKey:@"seoSwitch"];
@@ -470,6 +742,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     id wiki = [self makeWikiWithJSON:@{@"id": @"draft", @"is_published": @NO, @"enable_server_render": @NO}];
     UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
     [self.hostVC presentViewController:vc animated:NO completion:nil];
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"", @"enable_server_render": @NO}];
     UITextField *field = [vc valueForKey:@"suffixTextField"];
     field.text = @"team-wiki";
     [field sendActionsForControlEvents:UIControlEventEditingChanged];
@@ -482,6 +755,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     XCTAssertEqual([conn requestsWithMethod:@"DELETE"].count, 0);
     UIViewController *reopened = [self makePublishVCWithWiki:wiki connection:conn];
     [reopened loadViewIfNeeded];
+    [self completeLoadFor:reopened connection:conn info:@{@"publish_url": @"", @"enable_server_render": @NO}];
     XCTAssertEqualObjects(((UITextField *)[reopened valueForKey:@"suffixTextField"]).text, @"");
     XCTAssertFalse(((UISwitch *)[reopened valueForKey:@"seoSwitch"]).isOn);
 }
@@ -508,6 +782,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     vc.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
     [self.window makeKeyWindow];
     [self.hostVC presentViewController:vc animated:NO completion:nil];
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"team-wiki", @"enable_server_render": @YES}];
     UITextField *field = [vc valueForKey:@"suffixTextField"];
     XCTAssertTrue([self waitFor:^BOOL{ return field.isFirstResponder; } timeout:1.5]);
     UIView *card = [vc valueForKey:@"urlCardView"];
@@ -573,6 +848,8 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
         ]];
         [self.hostVC setOverrideTraitCollection:traits forChildViewController:vc];
         vc.view.frame = CGRectMake(0, 0, width, 640);
+        // Resolve the mock before attaching each size variant and starting keyboard transitions.
+        [self completeLoadFor:vc connection:conn info:@{@"publish_url": [wiki publicUrlSuffix], @"enable_server_render": @NO}];
         [self.hostVC.view addSubview:vc.view];
         [vc didMoveToParentViewController:self.hostVC];
         UITextField *field = [vc valueForKey:@"suffixTextField"];
@@ -620,6 +897,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
         XCTAssertLessThanOrEqual(CGRectGetMaxY(buttonFrame), CGRectGetMaxY(vc.view.bounds));
         if (largeText) XCTAssertGreaterThan(field.font.pointSize, 17);
         [self attachView:vc.view name:[NSString stringWithFormat:@"wiki-publish-%.0f-%@", width, largeText ? @"large-dark" : @"standard"]];
+        [vc.view endEditing:YES];
         [vc willMoveToParentViewController:nil];
         [vc.view removeFromSuperview];
         [vc removeFromParentViewController];
@@ -635,6 +913,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     [self.window makeKeyWindow];
     [self.hostVC presentViewController:vc animated:NO completion:nil];
     XCTAssertTrue([self waitFor:^BOOL{ return vc.view.window != nil; } timeout:1]);
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"", @"enable_server_render": @NO}];
     UITextField *field = [vc valueForKey:@"suffixTextField"];
     XCTAssertTrue([self waitFor:^BOOL{ return field.isFirstResponder; } timeout:1.5],
                   @"The presented sheet should focus the suffix field (test window key: %d)", self.window.isKeyWindow);
@@ -687,6 +966,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
 
     [self.hostVC presentViewController:vc animated:NO completion:nil];
     XCTAssertTrue([self waitFor:^BOOL{ return self.hostVC.presentedViewController == vc; } timeout:1.0]);
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"old-slug", @"enable_server_render": @NO}];
 
     UITextField *tf = [vc valueForKey:@"suffixTextField"];
     UISwitch *seo = [vc valueForKey:@"seoSwitch"];
@@ -728,6 +1008,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
 
     [self.hostVC presentViewController:vc animated:NO completion:nil];
     XCTAssertTrue([self waitFor:^BOOL{ return self.hostVC.presentedViewController == vc; } timeout:1.0]);
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"", @"enable_server_render": @NO}];
 
     UITextField *tf = [vc valueForKey:@"suffixTextField"];
     UIButton *primaryBtn = [vc valueForKey:@"primaryButton"];
@@ -789,6 +1070,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
 
     [self.hostVC presentViewController:vc animated:NO completion:nil];
     XCTAssertTrue([self waitFor:^BOOL{ return self.hostVC.presentedViewController == vc; } timeout:1.0]);
+    [self completeLoadFor:vc connection:conn info:@{@"publish_url": @"del-slug", @"enable_server_render": @YES}];
 
     UIButton *secondaryBtn = [vc valueForKey:@"secondaryButton"];
     XCTAssertEqualObjects(secondaryBtn.currentTitle, NSLocalizedString(@"Unpublish", @"Seafile"));
@@ -801,7 +1083,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     XCTAssertEqual(deletes.count, 1);
     XCTAssertEqualObjects(deletes.firstObject.url, @"/api/v2.1/wiki2/w-del/publish/");
     if (deletes.firstObject.success) deletes.firstObject.success(nil, nil, @{@"success": @YES});
-    // A slower refresh started on presentation must not restore the removed link.
+    // A repeated completion of the initial GET must not restore the removed link.
     WikiPublishRecordedRequest *refresh = [conn requestsWithMethod:@"GET"].firstObject;
     XCTAssertNotNil(refresh);
     if (refresh.success) refresh.success(nil, nil, @{@"publish_url": @"del-slug", @"enable_server_render": @YES});
@@ -814,6 +1096,140 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
 }
 
 #pragma mark - Card Badge Tests
+
+- (UIViewController *)showListWithConnection:(WikiPublishTestConnection *)conn wiki:(NSDictionary *)json
+{
+    UIViewController *list = [NSClassFromString(@"SeafWikiViewController") new];
+    [list setValue:conn forKey:@"connection"];
+    [list loadViewIfNeeded];
+    [list processWiki1:nil wiki2:@{@"wikis": @[json]}];
+    self.hostVC = list;
+    self.window.rootViewController = list;
+    UICollectionView *collection = [list valueForKey:@"collectionView"];
+    NSIndexPath *path = [NSIndexPath indexPathForItem:0 inSection:0];
+    XCTAssertTrue([self waitFor:^BOOL{ return [collection cellForItemAtIndexPath:path] != nil; } timeout:1]);
+    return list;
+}
+
+- (void)finishListLoad:(WikiPublishTestConnection *)conn wikis:(NSArray *)wikis
+{
+    for (WikiPublishRecordedRequest *request in conn.requests) {
+        if ([request.url hasSuffix:@"/wikis2/"]) request.success(nil, nil, @{@"wikis": wikis});
+        if ([request.url hasSuffix:@"/wikis/"]) request.success(nil, nil, @{@"data": @[]});
+    }
+}
+
+- (void)testDetailsRefreshVisibleBadgeWithoutRequestingTheListAgain
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    UIViewController *list = [self showListWithConnection:conn wiki:@{@"id": @"card", @"type": @"mine", @"name": @"Docs"}];
+    UICollectionView *collection = [list valueForKey:@"collectionView"];
+    NSIndexPath *path = [NSIndexPath indexPathForItem:0 inSection:0];
+    XCTAssertTrue([[collection cellForItemAtIndexPath:path] publishBadge].hidden);
+    id wiki = [list valueForKey:@"sections"][0][1];
+    [list presentPublishSheetForWiki:wiki];
+    XCTAssertTrue([self waitFor:^BOOL{ return list.presentedViewController.view.window != nil; } timeout:1]);
+    [self completeLoadFor:list.presentedViewController connection:conn info:@{@"publish_url": @"now-live"}];
+    XCTAssertTrue([self waitFor:^BOOL{
+        UIControl *badge = [[collection cellForItemAtIndexPath:path] publishBadge];
+        return badge && !badge.hidden;
+    } timeout:1]);
+    XCTAssertEqual(conn.requests.count, 1);
+}
+
+- (void)testDetailsRefreshMovedCardAfterAnOlderListLoadRebuiltItsModel
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    UIViewController *list = [self showListWithConnection:conn wiki:@{@"id": @"card", @"type": @"mine"}];
+    id original = [list valueForKey:@"sections"][0][1];
+    [list loadData];
+    [list presentPublishSheetForWiki:original];
+    XCTAssertTrue([self waitFor:^BOOL{ return conn.requests.count == 3; } timeout:1]);
+    [self finishListLoad:conn wikis:@[@{@"id": @"other", @"type": @"mine"},
+                                     @{@"id": @"card", @"type": @"mine", @"name": @"Renamed"}]];
+    XCTAssertTrue([self waitFor:^BOOL{ return [[list valueForKey:@"sections"][0] count] == 3; } timeout:1]);
+    id rebuilt = [list valueForKey:@"sections"][0][2];
+    XCTAssertNotEqual(rebuilt, original);
+    [self completeLoadFor:list.presentedViewController connection:conn info:@{@"publish_url": @"live", @"enable_server_render": @YES}];
+    XCTAssertTrue([rebuilt isPublished]);
+    XCTAssertEqualObjects([rebuilt publicUrl], @"https://example.com/wiki/publish/live");
+    XCTAssertTrue([rebuilt enableServerRender]);
+    XCTAssertFalse([[list valueForKey:@"sections"][0][1] isPublished]);
+    UICollectionView *collection = [list valueForKey:@"collectionView"];
+    NSIndexPath *path = [NSIndexPath indexPathForItem:1 inSection:0];
+    XCTAssertTrue([self waitFor:^BOOL{
+        UIControl *badge = [[collection cellForItemAtIndexPath:path] publishBadge];
+        return badge && !badge.hidden;
+    } timeout:1]);
+    XCTAssertEqual(conn.requests.count, 3);
+}
+
+- (void)testOlderListCannotUndoConfirmedURLAndSEOWhenBadgeDidNotChange
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    UIViewController *list = [self showListWithConnection:conn wiki:@{@"id": @"card", @"type": @"mine", @"public_url_suffix": @"old"}];
+    id original = [list valueForKey:@"sections"][0][1];
+    [list loadData];
+    [list presentPublishSheetForWiki:original];
+    XCTAssertTrue([self waitFor:^BOOL{ return conn.requests.count == 3; } timeout:1]);
+    [self completeLoadFor:list.presentedViewController connection:conn info:@{@"publish_url": @"new", @"enable_server_render": @YES}];
+    [self finishListLoad:conn wikis:@[@{@"id": @"card", @"type": @"mine", @"name": @"Renamed",
+                                       @"public_url": @"https://docs.example.com/wiki/publish/old", @"public_url_suffix": @"old"}]];
+    XCTAssertTrue([self waitFor:^BOOL{ return [list valueForKey:@"sections"][0][1] != original; } timeout:1]);
+    id current = [list valueForKey:@"sections"][0][1];
+    XCTAssertEqualObjects([current valueForKey:@"name"], @"Renamed");
+    XCTAssertEqualObjects([current publicUrl], @"https://docs.example.com/wiki/publish/new");
+    XCTAssertTrue([current supportsServerRender]);
+    XCTAssertTrue([current enableServerRender]);
+    XCTAssertEqual(conn.requests.count, 3);
+}
+
+- (void)testOlderDetailsDoNotOverwriteANewerList
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    UIViewController *list = [self showListWithConnection:conn wiki:@{@"id": @"card", @"type": @"mine"}];
+    id original = [list valueForKey:@"sections"][0][1];
+    [list presentPublishSheetForWiki:original];
+    XCTAssertTrue([self waitFor:^BOOL{ return conn.requests.count == 1; } timeout:1]);
+    WikiPublishRecordedRequest *details = conn.requests.firstObject;
+    [list loadData];
+    [self finishListLoad:conn wikis:@[@{@"id": @"card", @"type": @"mine", @"public_url_suffix": @"newest"}]];
+    XCTAssertTrue([self waitFor:^BOOL{ return [list valueForKey:@"sections"][0][1] != original; } timeout:1]);
+    details.success(nil, nil, @{@"publish_url": @""});
+    UITextField *field = [list.presentedViewController valueForKey:@"suffixTextField"];
+    XCTAssertTrue([self waitFor:^BOOL{ return field.enabled; } timeout:1]);
+    XCTAssertEqualObjects([[list valueForKey:@"sections"][0][1] publicUrlSuffix], @"newest");
+}
+
+- (void)testPreviousConnectionCannotUpdateSameWikiID
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    NSDictionary *card = @{@"id": @"card", @"type": @"mine"};
+    UIViewController *list = [self showListWithConnection:conn wiki:card];
+    [list presentPublishSheetForWiki:[list valueForKey:@"sections"][0][1]];
+    XCTAssertTrue([self waitFor:^BOOL{ return conn.requests.count == 1; } timeout:1]);
+    WikiPublishTestConnection *replacement = [[WikiPublishTestConnection alloc] initWithAddress:conn.address];
+    [list setValue:replacement forKey:@"connection"];
+    [list processWiki1:nil wiki2:@{@"wikis": @[card]}];
+    [self completeLoadFor:list.presentedViewController connection:conn info:@{@"publish_url": @"other-account"}];
+    XCTAssertFalse([[list valueForKey:@"sections"][0][1] isPublished]);
+    XCTAssertEqual(replacement.requests.count, 0);
+}
+
+- (void)testAccountChangeOnSameConnectionDiscardsDetails
+{
+    WikiPublishTestConnection *conn = [[WikiPublishTestConnection alloc] initWithAddress:@"https://example.com"];
+    id wiki = [self makeWikiWithJSON:@{@"id": @"card"}];
+    UIViewController *vc = [self makePublishVCWithWiki:wiki connection:conn];
+    [vc loadViewIfNeeded];
+    conn.accountIdentifier = @"https://example.com/another";
+    conn.requests.firstObject.success(nil, nil, @{@"publish_url": @"other-account"});
+    UIButton *status = [vc valueForKey:@"loadStatusButton"];
+    XCTAssertTrue([self waitFor:^BOOL{ return !status.configuration.showsActivityIndicator; } timeout:1]);
+    XCTAssertFalse([wiki isPublished]);
+    XCTAssertFalse(((UIButton *)[vc valueForKey:@"secondaryButton"]).enabled);
+    XCTAssertFalse(status.enabled);
+}
 
 - (void)testPublishedBadgeIsAccessibleControlAndTappableForMineAndSharedWikis
 {
