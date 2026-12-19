@@ -268,8 +268,9 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     [draftSheet loadViewIfNeeded];
     [self completeLoadFor:draftSheet connection:conn info:@{@"publish_url": @""}];
     XCTAssertEqualObjects(((UITextField *)[draftSheet valueForKey:@"suffixTextField"]).text, @"");
-    XCTAssertEqualObjects(((UIButton *)[draftSheet valueForKey:@"secondaryButton"]).currentTitle,
-                          NSLocalizedString(@"Cancel", @"Seafile"));
+    XCTAssertTrue(((UIButton *)[draftSheet valueForKey:@"secondaryButton"]).hidden);
+    XCTAssertEqualObjects(((UIButton *)[draftSheet valueForKey:@"primaryButton"]).currentTitle,
+                          NSLocalizedString(@"Publish", @"Seafile"));
 }
 
 - (void)testWikiInfoOlderServerFallbackAndCustomPublicDomainPreservation
@@ -609,11 +610,12 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     XCTAssertTrue(viewBtn1.hidden);
     XCTAssertFalse(copyBtn1.hidden);
     XCTAssertFalse(seo1.hidden);
-    XCTAssertFalse(secondaryBtn1.hidden);
-    XCTAssertEqualObjects(secondaryBtn1.currentTitle, NSLocalizedString(@"Cancel", @"Seafile"));
-    XCTAssertEqualObjects(primaryBtn1.currentTitle, NSLocalizedString(@"Submit", @"Seafile"));
+    XCTAssertTrue(secondaryBtn1.hidden);
+    XCTAssertEqualObjects(primaryBtn1.currentTitle, NSLocalizedString(@"Publish", @"Seafile"));
+    XCTAssertEqualObjects(tf1.placeholder, NSLocalizedString(@"Enter a custom path", @"Seafile"));
     XCTAssertTrue(copyBtn1.enabled);
     XCTAssertFalse(primaryBtn1.enabled);
+    XCTAssertEqualWithAccuracy(primaryBtn1.alpha, 0.65, 0.01);
     [copyBtn1 sendActionsForControlEvents:UIControlEventTouchUpInside];
     XCTAssertEqualObjects(UIPasteboard.generalPasteboard.string, @"https://dev.seafile.com/seahub/wiki/publish/");
 
@@ -621,11 +623,13 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     [tf1 sendActionsForControlEvents:UIControlEventEditingChanged];
     XCTAssertTrue(copyBtn1.enabled);
     XCTAssertFalse(primaryBtn1.enabled);
+    XCTAssertEqualWithAccuracy(primaryBtn1.alpha, 0.65, 0.01);
 
     tf1.text = @"   my-wiki-01 ";
     [tf1 sendActionsForControlEvents:UIControlEventEditingChanged];
     XCTAssertTrue(copyBtn1.enabled);
     XCTAssertTrue(primaryBtn1.enabled);
+    XCTAssertEqualWithAccuracy(primaryBtn1.alpha, 1.0, 0.01);
 
     [copyBtn1 sendActionsForControlEvents:UIControlEventTouchUpInside];
     XCTAssertEqualObjects(UIPasteboard.generalPasteboard.string, @"https://dev.seafile.com/seahub/wiki/publish/my-wiki-01");
@@ -666,6 +670,15 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     [tf2 sendActionsForControlEvents:UIControlEventEditingChanged];
     XCTAssertEqualObjects(secondaryBtn2.currentTitle, NSLocalizedString(@"Unpublish", @"Seafile"));
     XCTAssertFalse(primaryBtn2.enabled);
+    XCTAssertEqualWithAccuracy(primaryBtn2.alpha, 0.65, 0.01);
+    tf2.text = @"restored";
+    [tf2 sendActionsForControlEvents:UIControlEventEditingChanged];
+    XCTAssertTrue(primaryBtn2.enabled);
+    UIButton *clearBtn2 = [vc2 valueForKey:@"clearSuffixButton"];
+    XCTAssertEqual(tf2.rightView, clearBtn2);
+    [clearBtn2 sendActionsForControlEvents:UIControlEventTouchUpInside];
+    XCTAssertEqualObjects(tf2.text, @"");
+    XCTAssertFalse(primaryBtn2.enabled);
     XCTAssertEqual([conn requestsWithMethod:@"POST"].count, 0);
     XCTAssertEqual([conn requestsWithMethod:@"DELETE"].count, 0);
 }
@@ -679,7 +692,6 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     [self completeLoadFor:vc connection:conn info:@{@"publish_url": @""}];
     UITextField *field = [vc valueForKey:@"suffixTextField"];
     UILabel *tip = [vc valueForKey:@"urlTipLabel"];
-    UILabel *count = [vc valueForKey:@"characterCountLabel"];
     UIButton *primary = [vc valueForKey:@"primaryButton"];
     NSString *rules = NSLocalizedString(@"Wiki URL requirements", @"Seafile");
     NSString *maxLength = [@"a" stringByPaddingToLength:30 withString:@"a" startingAtIndex:0];
@@ -693,7 +705,6 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
         XCTAssertTrue(required.hidden);
         XCTAssertEqualObjects(field.accessibilityHint, tip.text);
         NSUInteger length = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
-        XCTAssertEqualObjects(count.text, ([NSString stringWithFormat:@"%lu / 30", (unsigned long)length]));
         XCTAssertEqual(primary.enabled, length > 0);
     }
     XCTAssertEqual([conn requestsWithMethod:@"POST"].count, 0);
@@ -749,7 +760,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     UISwitch *seo = [vc valueForKey:@"seoSwitch"];
     seo.on = YES;
     [seo sendActionsForControlEvents:UIControlEventValueChanged];
-    [[vc valueForKey:@"secondaryButton"] sendActionsForControlEvents:UIControlEventTouchUpInside];
+    [[vc valueForKey:@"closeButton"] sendActionsForControlEvents:UIControlEventTouchUpInside];
     XCTAssertTrue([self waitFor:^BOOL{ return self.hostVC.presentedViewController == nil; } timeout:3]);
     XCTAssertEqual([conn requestsWithMethod:@"POST"].count, 0);
     XCTAssertEqual([conn requestsWithMethod:@"DELETE"].count, 0);
@@ -786,42 +797,55 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
     UITextField *field = [vc valueForKey:@"suffixTextField"];
     XCTAssertTrue([self waitFor:^BOOL{ return field.isFirstResponder; } timeout:1.5]);
     UIView *card = [vc valueForKey:@"urlCardView"];
+    UIView *prefixContainer = [vc valueForKey:@"prefixContainer"];
     UISwitch *seo = [vc valueForKey:@"seoSwitch"];
     UILabel *seoDescription = [vc valueForKey:@"seoDescriptionLabel"];
     UIButton *primary = [vc valueForKey:@"primaryButton"];
     UIButton *copyButton = [vc valueForKey:@"urlCopyButton"];
     UIButton *viewButton = [vc valueForKey:@"viewButton"];
     UIColor *title = [primary titleColorForState:UIControlStateNormal];
+    UIColor *focusBlue = [UIColor colorWithRed:62.0/255.0 green:132.0/255.0 blue:247.0/255.0 alpha:1.0];
+    UIColor *copyOrange = [UIColor colorWithRed:237.0/255.0 green:113.0/255.0 blue:9.0/255.0 alpha:1.0];
+    UIColor *actionOrange = [UIColor colorWithRed:1.0 green:128.0/255.0 blue:0.0 alpha:1.0];
+    UIColor *lightSecondary = [UIColor colorWithRed:102.0/255.0 green:102.0/255.0 blue:102.0/255.0 alpha:1.0];
+    UIColor *lightPrefixBg = [UIColor colorWithRed:245.0/255.0 green:245.0/255.0 blue:245.0/255.0 alpha:1.0];
+    UIColor *darkPrefixBg = [UIColor colorWithRed:44.0/255.0 green:44.0/255.0 blue:46.0/255.0 alpha:1.0];
+    UIColor *lightSheetBg = [UIColor colorWithRed:1.0 green:1.0 blue:1.0 alpha:1.0];
+    UIColor *darkSheetBg = [UIColor colorWithRed:28.0/255.0 green:28.0/255.0 blue:30.0/255.0 alpha:1.0];
+    UIColor *lightBorder = [UIColor colorWithRed:0.0 green:40.0/255.0 blue:100.0/255.0 alpha:0.12];
     for (NSNumber *style in @[@(UIUserInterfaceStyleLight), @(UIUserInterfaceStyleDark)]) {
         vc.overrideUserInterfaceStyle = style.integerValue;
         [self spin:0.3];
         UITraitCollection *traits = vc.traitCollection;
         BOOL dark = traits.userInterfaceStyle == UIUserInterfaceStyleDark;
         XCTAssertEqual(traits.userInterfaceStyle, style.integerValue);
-        UIColor *accent = [SeafTheme accentOrange];
-        XCTAssertEqualObjects(field.tintColor, accent);
-        XCTAssertTrue(CGColorEqualToColor(card.layer.borderColor, [accent resolvedColorWithTraitCollection:traits].CGColor));
-        XCTAssertEqualObjects(copyButton.configuration.baseForegroundColor, accent);
-        XCTAssertEqualObjects(viewButton.configuration.baseForegroundColor, accent);
-        XCTAssertEqualObjects(seo.onTintColor, accent);
-        XCTAssertEqualObjects(primary.backgroundColor, accent);
-        BOOL darkTitle = dark || traits.accessibilityContrast == UIAccessibilityContrastHigh;
-        XCTAssertEqualObjects([title resolvedColorWithTraitCollection:traits], darkTitle ? UIColor.blackColor : UIColor.whiteColor);
+        XCTAssertEqualObjects(field.tintColor, focusBlue);
+        XCTAssertTrue(CGColorEqualToColor(card.layer.borderColor, focusBlue.CGColor));
+        XCTAssertEqualObjects(copyButton.configuration.baseForegroundColor, copyOrange);
+        XCTAssertEqualObjects([viewButton.configuration.baseForegroundColor resolvedColorWithTraitCollection:traits],
+                              [(dark ? UIColor.secondaryLabelColor : lightSecondary) resolvedColorWithTraitCollection:traits]);
+        XCTAssertEqualObjects(seo.onTintColor, actionOrange);
+        XCTAssertEqualObjects(primary.backgroundColor, actionOrange);
+        XCTAssertEqualObjects([title resolvedColorWithTraitCollection:traits], UIColor.whiteColor);
         XCTAssertEqualObjects([vc.view.backgroundColor resolvedColorWithTraitCollection:traits],
-                              [[SeafTheme groupedSurface] resolvedColorWithTraitCollection:traits]);
-        XCTAssertEqualObjects(card.backgroundColor, [SeafTheme primarySurface]);
-        XCTAssertEqualObjects(seoDescription.textColor, [SeafTheme secondaryText]);
+                              dark ? darkSheetBg : lightSheetBg);
+        XCTAssertEqualObjects([card.backgroundColor resolvedColorWithTraitCollection:traits],
+                              dark ? darkSheetBg : lightSheetBg);
+        XCTAssertEqualObjects([prefixContainer.backgroundColor resolvedColorWithTraitCollection:traits],
+                              dark ? darkPrefixBg : lightPrefixBg);
+        XCTAssertEqualObjects([seoDescription.textColor resolvedColorWithTraitCollection:traits],
+                              [(dark ? UIColor.secondaryLabelColor : lightSecondary) resolvedColorWithTraitCollection:traits]);
         [self attachView:self.window name:dark ? @"wiki-publish-theme-dark" : @"wiki-publish-theme-light"];
     }
-    UITraitCollection *highContrast = [UITraitCollection traitCollectionWithTraitsFromCollections:@[
-        [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight],
-        [UITraitCollection traitCollectionWithAccessibilityContrast:UIAccessibilityContrastHigh]
-    ]];
-    XCTAssertEqualObjects([title resolvedColorWithTraitCollection:highContrast], UIColor.blackColor);
+    vc.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+    [field resignFirstResponder];
+    [self spin:0.2];
+    XCTAssertTrue(CGColorEqualToColor(card.layer.borderColor, [lightBorder resolvedColorWithTraitCollection:vc.traitCollection].CGColor));
     field.text = @"";
     [field sendActionsForControlEvents:UIControlEventEditingChanged];
     XCTAssertFalse(primary.enabled);
-    XCTAssertEqualObjects(primary.backgroundColor, [SeafTheme fill]);
+    XCTAssertEqualObjects(primary.backgroundColor, actionOrange);
+    XCTAssertEqualWithAccuracy(primary.alpha, 0.65, 0.01);
 }
 
 - (void)testPublishLayoutFitsNarrowWidthsAndAccessibilityText
@@ -868,7 +892,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
         XCTAssertGreaterThanOrEqual(close.bounds.size.width, 44);
         XCTAssertGreaterThanOrEqual(close.bounds.size.height, 44);
         XCTAssertGreaterThan(field.bounds.size.width, 80);
-        XCTAssertGreaterThanOrEqual(field.bounds.size.height, 52);
+        XCTAssertGreaterThanOrEqual(field.bounds.size.height, 48);
         XCTAssertGreaterThan(scroll.bounds.size.height, 100);
         XCTAssertLessThanOrEqual(scroll.contentSize.width, width + 1, @"Long prefixes must wrap rather than scroll horizontally");
         for (UILabel *label in @[prefix, description]) {
@@ -878,6 +902,7 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
         CGRect prefixFrame = [prefix convertRect:prefix.bounds toView:vc.view];
         CGRect fieldFrame = [field convertRect:field.bounds toView:vc.view];
         UIView *card = [vc valueForKey:@"urlCardView"];
+        CGRect cardFrame = [card convertRect:card.bounds toView:vc.view];
         CGRect input = [field convertRect:field.bounds toView:card];
         XCTAssertEqualWithAccuracy(CGRectGetMinX(input), 0, 0.5);
         XCTAssertEqualWithAccuracy(CGRectGetMaxY(input), CGRectGetMaxY(card.bounds), 0.5);
@@ -887,15 +912,17 @@ typedef void (^WikiPublishRequestFailure)(NSURLRequest *request, NSHTTPURLRespon
             XCTAssertTrue([hit isDescendantOfView:field], @"Input padding should focus the text field");
         }
         UIButton *copyButton = [vc valueForKey:@"urlCopyButton"];
-        CGPoint copyCenter = [copyButton convertPoint:CGPointMake(22, 22) toView:card];
-        XCTAssertTrue([[card hitTest:copyCenter withEvent:nil] isDescendantOfView:copyButton]);
+        CGRect copyFrame = [copyButton convertRect:copyButton.bounds toView:vc.view];
+        XCTAssertLessThanOrEqual(CGRectGetMaxY(copyFrame), CGRectGetMinY(cardFrame));
+        CGPoint copyCenter = [copyButton convertPoint:CGPointMake(CGRectGetMidX(copyButton.bounds), CGRectGetMidY(copyButton.bounds)) toView:vc.view];
+        XCTAssertTrue([[vc.view hitTest:copyCenter withEvent:nil] isDescendantOfView:copyButton]);
         CGRect buttonFrame = [primary convertRect:primary.bounds toView:vc.view];
         XCTAssertLessThanOrEqual(CGRectGetMaxY(prefixFrame), CGRectGetMinY(fieldFrame));
-        XCTAssertGreaterThanOrEqual(CGRectGetMinX(fieldFrame), 20);
-        XCTAssertLessThanOrEqual(CGRectGetMaxX(fieldFrame), width - 20 + 1);
+        XCTAssertGreaterThanOrEqual(CGRectGetMinX(fieldFrame), 24);
+        XCTAssertLessThanOrEqual(CGRectGetMaxX(fieldFrame), width - 24 + 1);
         XCTAssertGreaterThanOrEqual(CGRectGetMinY(buttonFrame), CGRectGetMaxY(scroll.frame));
         XCTAssertLessThanOrEqual(CGRectGetMaxY(buttonFrame), CGRectGetMaxY(vc.view.bounds));
-        if (largeText) XCTAssertGreaterThan(field.font.pointSize, 17);
+        if (largeText) XCTAssertGreaterThan(field.font.pointSize, 16);
         [self attachView:vc.view name:[NSString stringWithFormat:@"wiki-publish-%.0f-%@", width, largeText ? @"large-dark" : @"standard"]];
         [vc.view endEditing:YES];
         [vc willMoveToParentViewController:nil];
