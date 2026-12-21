@@ -1073,3 +1073,4 @@
 "System" = "System";
 "Light" = "Light";
 "Dark" = "Dark";
+"Refresh failed. Showing cached files. Please try again later." = "Échec de l’actualisation. Les fichiers en cache sont affichés. Veuillez réessayer plus tard.";

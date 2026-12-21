@@ -21,6 +21,7 @@
 #import "SeafDataTaskManager.h"
 #import "SeafStorage.h"
 #import "SeafRealmManager.h"
+#import "SeafResumableUploadStore.h"
 
 
 
@@ -203,11 +204,13 @@
 }
 
 - (BOOL)uploadLivePhoto {
-    return self.udir.connection.isUploadLivePhotoEnabled;
+    NSNumber *setting = self.model.backupLivePhotoSetting;
+    return setting ? setting.boolValue : self.udir.connection.isUploadLivePhotoEnabled;
 }
 
 - (BOOL)useJpgForStaticPhoto {
-    return self.udir.connection.isUseJpgForStaticPhoto;
+    NSNumber *setting = self.model.backupJpgSetting;
+    return setting ? setting.boolValue : self.udir.connection.isUseJpgForStaticPhoto;
 }
 
 - (NSString *)strContent {
@@ -306,6 +309,8 @@
 }
 
 - (void)uploadProgress:(float)progress {
+    // Kept so a cell built later (or rebuilt) starts from here instead of 0.
+    _uProgress = progress;
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.delegate uploadProgress:self progress:progress];
         if (self.taskProgressBlock) {
@@ -423,12 +428,29 @@
     if (error) {
         Warning("Failed to remove file %@: %@", self.model.lpath, error);
     }
+    if (self.uploadFileAutoSync) {
+        NSString *parentDir = [self.model.lpath stringByDeletingLastPathComponent];
+        if ([[parentDir lastPathComponent] hasPrefix:@"backup-"]) {
+            [Utils removeDirIfEmpty:parentDir];
+        }
+    }
 }
 
 - (void)cancel {
     Debug("Cancel uploadFile: %@", self.model.lpath);
+    // The user removed this upload: a resumable attempt is dropped, not kept.
+    self.model.userCancelled = YES;
+    SeafConnection *conn = self.udir.connection;
+    NSString *taskId = self.model.taskId;
+    if (taskId.length > 0) {
+        [[SeafResumableUploadStore sharedStore] abandonTaskIds:@[taskId] reason:@"user-cancelled"];
+    }
+    if (conn) {
+        [SeafDataTaskManager.sharedObject removeUploadTask:self forAccount:conn];
+        [SeafDataTaskManager.sharedObject removeUploadFileTaskInStorage:self];
+    }
     if (!self.udir) return;
-    
+
     @synchronized(self) {
         [self.task cancel];
         [self cleanup];
@@ -531,6 +553,13 @@
         [self.delegate uploadComplete:!error file:self oid:oid];
         if (self.staredFileDelegate) {
             [self.staredFileDelegate uploadComplete:!error file:self oid:oid];
+        }
+        // Whoever queued the task has recorded its completion by now: the
+        // resumable receipt kept for crash recovery can go (plan §6.6). Not
+        // when the creator acknowledges it itself: the Files app may still fail
+        // to record the item, and its next delivery needs the receipt.
+        if (!error && !self.model.creatorAcknowledgesReceipt) {
+            [[SeafResumableUploadStore sharedStore] acknowledgeTaskId:self.model.taskId];
         }
     });
 

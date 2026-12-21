@@ -136,7 +136,7 @@ static NSString *const kTagSelectorCellId = @"TagSelectorCell";
     [toolbar addSubview:doneBtn];
 
     UILabel *titleLabel = [UILabel new];
-    titleLabel.text = NSLocalizedString(@"Tags", @"tag selector title");
+    titleLabel.text = NSLocalizedString(@"_tags", @"tag selector title");
     titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     titleLabel.textAlignment = NSTextAlignmentCenter;
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;

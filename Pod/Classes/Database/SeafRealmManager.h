@@ -18,6 +18,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)updateCachePhotoWithIdentifier:(NSString *)identifier forAccount:(NSString *)account andStatus:(NSString *)status;
 
+/// Identifiers are the same account-prefixed keys used for individual uploads.
+- (BOOL)updateCachePhotosWithIdentifiers:(NSArray<NSString *> *)identifiers forAccount:(NSString *)account andStatus:(NSString *)status;
+
 - (NSInteger)numOfCachedPhotosWithStatus:(NSString *)status forAccount:(NSString *)account;
 
 - (NSInteger)numOfCachedPhotosWhithAccount:(NSString *)account;
@@ -34,6 +37,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Check if a photo exists in the realm. added at 2024.7.30
 - (BOOL)isPhotoExistInRealm:(NSString *)identifier forAccount:(NSString *)account;
+
+/// Snapshot of the identifiers recognized by isPhotoExistInRealm:forAccount:.
+- (NSSet<NSString *> *)cachedPhotoIdentifiersForAccount:(NSString *)account;
 
 //Used for version update after 2.9.27,delete the status "false" photo.Only record uploaded photos.
 - (void)deletePhotoWithNotUploadedStatus;

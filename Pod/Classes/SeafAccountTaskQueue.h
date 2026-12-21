@@ -82,7 +82,6 @@
 - (void)cancelAllUploadTasks;
 - (void)cancelAllDownloadTasks;
 - (void)cancelAutoSyncTasks;
-- (void)cancelAutoSyncVideoTasks;
 - (void)cancelUploadTasksForLocalIdentifier:(NSArray<NSString *> *_Nullable)accountIdentifiers;
 
 - (void)postUploadTaskStatusChangedNotification;

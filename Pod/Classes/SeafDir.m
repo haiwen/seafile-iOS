@@ -22,6 +22,7 @@
 #import "SeafUploadOperation.h"
 #import "SeafRealmManager.h"
 #import "SeafDateFormatter.h"
+#import "SeafResumableUploadPolicy.h"
 
 typedef NSComparisonResult (^SeafSortableCmp)(id<SeafSortable> obj1, id<SeafSortable> obj2);
 
@@ -30,12 +31,15 @@ typedef NSComparisonResult (^SeafCmpFunc)(id obj1, id obj2, SeafSortableCmp comp
 #pragma mark - Natural Sort Helpers (matching web frontend logic)
 
 /// Check if the string contains only ASCII letters and digits.
+/// Not alphanumericCharacterSet: it includes Chinese characters, which would send them through
+/// the fast path against ASCII names but not against other names, making the order inconsistent.
 static BOOL seafIsLetterOrNumber(NSString *str) {
     if (str.length == 0) return NO;
     static NSCharacterSet *nonAlnum = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSMutableCharacterSet *alnum = [NSMutableCharacterSet alphanumericCharacterSet];
+        NSCharacterSet *alnum = [NSCharacterSet characterSetWithCharactersInString:
+                                 @"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"];
         nonAlnum = [alnum invertedSet];
     });
     return [str rangeOfCharacterFromSet:nonAlnum].location == NSNotFound;
@@ -96,6 +100,11 @@ static NSLocale *seafZhLocale(void) {
 /// Compare two strings using the same logic as the web frontend's compareTwoString().
 /// Sort order: non-Chinese before Chinese; numbers compared by numeric value; Chinese by pinyin.
 static NSComparisonResult seafNaturalCompare(NSString *a, NSString *b) {
+    // A nil name (e.g. an upload with no local path) would make the regex split throw,
+    // and checkSorted: calls this outside any @try. Treat it as empty so it sorts first.
+    a = a ?: @"";
+    b = b ?: @"";
+
     // Fast path: both are pure letters/numbers
     if (seafIsLetterOrNumber(a) && seafIsLetterOrNumber(b)) {
         return [a compare:b options:NSCaseInsensitiveSearch | NSNumericSearch
@@ -143,16 +152,14 @@ static NSComparisonResult seafNaturalCompare(NSString *a, NSString *b) {
 #pragma mark - Sort Comparators
 
 static SeafCmpFunc seafCmpFunc = ^(id obj1, id obj2, SeafSortableCmp comparator) {
+    // Folders always come before files; the selected order applies within each group.
+    BOOL isDir1 = [obj1 isKindOfClass:[SeafDir class]];
+    BOOL isDir2 = [obj2 isKindOfClass:[SeafDir class]];
+    if (isDir1 != isDir2) {
+        return isDir1 ? NSOrderedAscending : NSOrderedDescending;
+    }
     if ([obj1 conformsToProtocol:@protocol(SeafSortable)] && [obj2 conformsToProtocol:@protocol(SeafSortable)]) {
         return comparator((id<SeafSortable>)obj1, (id<SeafSortable>)obj2);
-    } else if ([obj1 isKindOfClass:[SeafDir class]] && [obj2 isKindOfClass:[SeafDir class]]) {
-        return seafNaturalCompare([(SeafDir *)obj1 name], [(SeafDir *)obj2 name]);
-    } else if ([obj1 isKindOfClass:[SeafDir class]] || [obj2 isKindOfClass:[SeafDir class]]) {
-        if ([obj1 isKindOfClass:[SeafDir class]]) {
-            return NSOrderedAscending;
-        } else {
-            return NSOrderedDescending;
-        }
     }
     return NSOrderedSame;
 };
@@ -166,7 +173,12 @@ static NSComparator seafSortByName = ^(id a, id b) {
 
 static NSComparator seafSortByMtime = ^(id a, id b) {
     return seafCmpFunc(a, b, ^(id<SeafSortable> obj1, id<SeafSortable> obj2) {
-        return [[NSNumber numberWithLongLong:obj2.mtime] compare:[NSNumber numberWithLongLong:obj1.mtime]];
+        // Newest first; equal times fall back to name so the order stays stable across reloads.
+        long long t1 = obj1.mtime, t2 = obj2.mtime;
+        if (t1 != t2) {
+            return t1 > t2 ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return seafNaturalCompare(obj1.name, obj2.name);
     });
 };
 
@@ -174,6 +186,7 @@ static NSComparator seafSortByMtime = ^(id a, id b) {
 @interface SeafDir ()
 @property NSObject *uploadLock;
 @property (readonly, nonatomic) NSMutableArray *uploadItems;//Files being uploaded in the current directory.
+@property (nonatomic, copy) NSString *allItemsSortKey;// Sort order _allItems was sorted by.
 
 // File size index for Live Photo detection
 @property (nonatomic, strong, readwrite) NSDictionary<NSString *, NSNumber *> *serverFileIndex;
@@ -255,11 +268,13 @@ static NSComparator seafSortByMtime = ^(id a, id b) {
 
 - (void)unload
 {
-    self.ooid = nil;
-    _items = nil;
-    _allItems = nil;
-    _uploadItems = nil;
-    self.state = SEAF_DENTRY_INIT;
+    @synchronized(self) {
+        self.ooid = nil;
+        _items = nil;
+        _allItems = nil;
+        _uploadItems = nil;
+        self.state = SEAF_DENTRY_INIT;
+    }
 }
 
 static BOOL SeafFPResponseHasListing(id JSON);
@@ -300,7 +315,11 @@ static BOOL SeafFPResponseHasListing(id JSON);
         SeafBase *newItem = nil;
         NSString *type = [itemInfo objectForKey:@"type"];
         NSString *name = [itemInfo objectForKey:@"name"];
-        NSString *path = [self.path isEqualToString:@"/"] ? [NSString stringWithFormat:@"/%@", name]:[NSString stringWithFormat:@"%@/%@", self.path, name];
+        // A resumable upload's staging file exists only until it is renamed
+        // to its real name; never show it (resumable plan §3.3).
+        if ([type isEqual:@"file"] && [SeafResumableUploadPolicy isStagingName:name])
+            continue;
+        NSString *path = [self.path stringByAppendingPathComponent:name];
 
         if ([type isEqual:@"file"]) {
             newItem = [[SeafFile alloc] initWithConnection:self.connection oid:[itemInfo objectForKey:@"id"] repoId:self.repoId name:name path:path mtime:[[itemInfo objectForKey:@"mtime"] integerValue:0] size:[[itemInfo objectForKey:@"size"] integerValue:0]];
@@ -435,12 +454,19 @@ static BOOL SeafFPResponseHasListing(id JSON);
 - (void)loadContentSuccess:(void (^)(SeafDir *dir))success failure:(void (^)(SeafDir *dir, NSError *error))failure
            requireListing:(BOOL)requireListing
 {
+    [self loadContentSuccess:success failure:failure requireListing:requireListing shouldApplyResponse:nil];
+}
+
+- (void)loadContentSuccess:(void (^)(SeafDir *dir))success failure:(void (^)(SeafDir *dir, NSError *error))failure
+           requireListing:(BOOL)requireListing shouldApplyResponse:(BOOL (^)(void))shouldApply
+{
     // Files app index (main app only): the store's seq before the request
     // lets the indexer tell whether the extension changed the directory
     // while the listing was in flight.
     long long indexStartSeq = [self fp_indexStartSeq];
-    [self.connection sendRequest:self.url
+    [self.connection sendRequest:self.url timeout:DIRECTORY_TIMEOUT
                     success:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON) {
+                        if (shouldApply && !shouldApply()) return;
                         if (requireListing && (!SeafFPResponseHasListing(JSON)
                             || ([@"uptodate" isEqual:JSON] && !self.items))) {
                             if (failure) failure(self, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotParseResponse userInfo:nil]);
@@ -450,7 +476,9 @@ static BOOL SeafFPResponseHasListing(id JSON);
                         self->_uploadItems = nil;
                         [self handleResponse:response json:JSON];
                         if (!self.items || !SeafFPResponseHasListing(JSON)) {
-                            if (failure) failure(self, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotParseResponse userInfo:nil]);
+                            NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotParseResponse userInfo:nil];
+                            if (failure) failure(self, error);
+                            else [self.delegate download:self failed:error];
                             return;
                         }
                         // Also after "Already uptodate": the server confirmed
@@ -460,6 +488,7 @@ static BOOL SeafFPResponseHasListing(id JSON);
                         if (success)  success(self);
                     }
                     failure:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error) {
+                        if (shouldApply && !shouldApply()) return;
                         self.state = SEAF_DENTRY_INIT;
                         [self fp_indexListingForResponse:(self->_items ? @"uptodate" : nil) startSeq:-1];
                         if (failure) failure(self, error);
@@ -528,25 +557,27 @@ static BOOL SeafFPResponseHasListing(id JSON)
 
 - (void)updateItems:(NSMutableArray *)items
 {
-    int i = 0;
-    if (!_items)
-        _items = items;
-    else {
-        NSMutableDictionary *dict = [[NSMutableDictionary alloc] init];
-        for (SeafBase *obj in _items) {
-            [dict setObject:obj forKey:[obj key]];
-        }
-        for (i = 0; i < [items count]; ++i) {
-            SeafBase *obj = (SeafBase*)[items objectAtIndex:i];
-            SeafBase *oldObj = [dict objectForKey:[obj key]];
-            if (oldObj && [obj class] == [oldObj class]) {
-                [oldObj updateWithEntry:obj];
-                [items replaceObjectAtIndex:i withObject:oldObj];
+    @synchronized(self) {
+        int i = 0;
+        if (!_items)
+            _items = items;
+        else {
+            NSMutableDictionary *dict = [[NSMutableDictionary alloc] init];
+            for (SeafBase *obj in _items) {
+                [dict setObject:obj forKey:[obj key]];
             }
+            for (i = 0; i < [items count]; ++i) {
+                SeafBase *obj = (SeafBase*)[items objectAtIndex:i];
+                SeafBase *oldObj = [dict objectForKey:[obj key]];
+                if (oldObj && [obj class] == [oldObj class]) {
+                    [oldObj updateWithEntry:obj];
+                    [items replaceObjectAtIndex:i withObject:oldObj];
+                }
+            }
+            _items = items;
         }
-        _items = items;
+        _allItems = nil;
     }
-    _allItems = nil;
 }
 
 - (void)updateWithEntry:(SeafBase *)entry
@@ -606,14 +637,18 @@ static BOOL SeafFPResponseHasListing(id JSON)
      _allItems = nil;
 }
 
+- (NSString *)currentSortKey
+{
+    id key = [SeafStorage.sharedObject objectForKey:[self configKeyForSort]];
+    if ([key isKindOfClass:[NSString class]] && [@"MTIME" caseInsensitiveCompare:key] == NSOrderedSame) {
+        return @"MTIME";
+    }
+    return @"NAME";
+}
+
 - (NSComparator)getCmpFunc
 {
-    NSString *confKey = [self configKeyForSort];
-    NSString *key = [SeafStorage.sharedObject objectForKey:confKey];
-    if ([@"MTIME" caseInsensitiveCompare:key] == NSOrderedSame) {
-        return seafSortByMtime;
-    }
-    return seafSortByName;
+    return [[self currentSortKey] isEqualToString:@"MTIME"] ? seafSortByMtime : seafSortByName;
 }
 
 - (void)loadedItems:(NSMutableArray *)items
@@ -623,9 +658,11 @@ static BOOL SeafFPResponseHasListing(id JSON)
 
 - (void)clearCache
 {
-    self.state = SEAF_DENTRY_INIT;
-    _items = nil;
-    _allItems = nil;
+    @synchronized(self) {
+        self.state = SEAF_DENTRY_INIT;
+        _items = nil;
+        _allItems = nil;
+    }
     [self.connection removeKey:self.cacheKey entityName:ENTITY_DIRECTORY];
 }
 
@@ -661,7 +698,10 @@ static BOOL SeafFPResponseHasListing(id JSON)
 
 - (NSArray *)allItems
 {
-    if (_allItems)
+    // The sort order is shared by all folders, so it may have been changed in another
+    // folder since this list was cached; re-sort instead of returning the old order.
+    NSString *sortKey = [self currentSortKey];
+    if (_allItems && [sortKey isEqualToString:self.allItemsSortKey])
         return _allItems;
 
     NSMutableArray *arr = [[NSMutableArray alloc] init];
@@ -671,6 +711,7 @@ static BOOL SeafFPResponseHasListing(id JSON)
      }
     [self sortItems:arr];
     _allItems = arr;
+    self.allItemsSortKey = sortKey;
     return _allItems;
 }
 
@@ -691,6 +732,42 @@ static BOOL SeafFPResponseHasListing(id JSON)
         }
     }
     return nil;
+}
+
+- (SeafDirNameLookup)caseInsensitiveNameLookup
+{
+    NSMutableArray<NSString *> *names;
+    @synchronized(self) {
+        NSArray *items = _items;
+        names = [NSMutableArray arrayWithCapacity:items.count];
+        for (SeafBase *entry in items) {
+            if (entry.name) [names addObject:entry.name];
+        }
+    }
+    NSMutableArray<NSString *> *keys = [NSMutableArray arrayWithCapacity:names.count];
+    NSMutableDictionary<NSString *, NSString *> *originalNames = [NSMutableDictionary dictionaryWithCapacity:names.count];
+    for (NSString *originalName in names) {
+        NSString *key = originalName.precomposedStringWithCanonicalMapping;
+        if (key && !originalNames[key]) {
+            [keys addObject:key];
+            originalNames[key] = originalName;
+        }
+    }
+
+    NSComparator compareNames = ^NSComparisonResult(NSString *left, NSString *right) {
+        return [left caseInsensitiveCompare:right];
+    };
+    // Keep the first entry in directory order when multiple names compare equal.
+    NSArray<NSString *> *sortedKeys = [keys sortedArrayWithOptions:NSSortStable usingComparator:compareNames];
+    return ^NSString *(NSString *name) {
+        if (!name) return nil;
+        NSString *key = name.precomposedStringWithCanonicalMapping;
+        NSUInteger index = [sortedKeys indexOfObject:key
+                                        inSortedRange:NSMakeRange(0, sortedKeys.count)
+                                              options:NSBinarySearchingFirstEqual
+                                      usingComparator:compareNames];
+        return index == NSNotFound ? nil : originalNames[sortedKeys[index]];
+    };
 }
 
 - (void)loadContent:(BOOL)force;

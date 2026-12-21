@@ -711,10 +711,10 @@ static const CGFloat kPreviewToolbarHeight = 44.0;
     __weak SeafDetailViewController *weakSelf = self;
     [(SeafFile *)self.preViewItem setStarred:NO withBlock:^(BOOL success) {
         if (success) {
-            [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Successfully unstarred", @"Seafile")];
+            [SVProgressHUD showSuccessWithStatus:[NSString stringWithFormat:NSLocalizedString(@"%@ has been unstarred", @"Seafile"), self.preViewItem.name ?: @""]];
             [weakSelf updateToolbarButtons]; // Use weakSelf to avoid retain cycle
         } else {
-            [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to unstar", @"Seafile")];
+            [SVProgressHUD showErrorWithStatus:[NSString stringWithFormat:NSLocalizedString(@"Failed to unstar %@", @"Seafile"), self.preViewItem.name ?: @""]];
         }
     }];
 }

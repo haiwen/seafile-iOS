@@ -19,6 +19,7 @@
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
 #import <SystemConfiguration/SystemConfiguration.h>
+#import <AFNetworking/AFURLResponseSerialization.h>
 #import <UniversalDetector/UniversalDetector.h>
 
 // Static variable to hold the presenter block
@@ -792,6 +793,39 @@ static CustomInputViewPresenterBlock _sharedCustomInputPresenter = nil;
                                };
     NSError *error = [NSError errorWithDomain:@"Seafile" code:-1 userInfo:userInfo];
     return error;
+}
+
+// AFJSONResponseSerializer reports an error body that is not valid JSON (e.g. a text/plain 403)
+// as the JSON parsing error, with AFNetworking's HTTP error under NSUnderlyingErrorKey.
+static NSError *SeafHTTPResponseError(NSError *error)
+{
+    while (error) {
+        if ([error.domain isEqualToString:AFURLResponseSerializationErrorDomain]) return error;
+        id underlying = error.userInfo[NSUnderlyingErrorKey];
+        error = [underlying isKindOfClass:[NSError class]] ? underlying : nil;
+    }
+    return nil;
+}
+
++ (BOOL)isHTTPResponseError:(NSError *)error
+{
+    return SeafHTTPResponseError(error) != nil;
+}
+
++ (NSString *)userFacingMessageForError:(NSError *)error fallback:(NSString *)fallback
+{
+    if (!error) return fallback;
+    NSError *httpError = SeafHTTPResponseError(error);
+    if (httpError) {
+        // AFNetworking's description is English in every language, so show the caller's
+        // localized message instead, keeping the status code for support.
+        NSHTTPURLResponse *response = httpError.userInfo[AFNetworkingOperationFailingURLResponseErrorKey];
+        if ([response isKindOfClass:[NSHTTPURLResponse class]] && (response.statusCode < 200 || response.statusCode >= 300)) {
+            return [NSString stringWithFormat:@"%@ (%ld)", fallback, (long)response.statusCode];
+        }
+        return fallback;
+    }
+    return error.localizedDescription.length > 0 ? error.localizedDescription : fallback;
 }
 
 + (NSString *)convertToALAssetUrl:(NSString *)fileURL andIdentifier:(NSString *)identifier {

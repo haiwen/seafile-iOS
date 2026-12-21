@@ -93,8 +93,13 @@
 		71AC72A87A85B3EFF84A135D /* SeafShareRecentViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = D0B6635DFA56E717BD59C5FC /* SeafShareRecentViewController.m */; };
 		7354777D2C3444E394BB2F31 /* libPods-SeafAction.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 159E0D2A7419F67E532A240F /* libPods-SeafAction.a */; };
 		78139AE17AA4FF6B02B6034D /* IPadLayoutTests.m in Sources */ = {isa = PBXBuildFile; fileRef = BB1C4D732B254AED923F64A5 /* IPadLayoutTests.m */; };
+		A7E1C0DE5EAF1EB0057E5701 /* WikiWebViewTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C0DE5EAF1EB0057E5702 /* WikiWebViewTests.m */; };
 		A618251A5F4E493EB2CB8CF0 /* ActivityPreviewTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */; };
+		53EC99E80C4D4ABFAD7CDE54 /* DirectoryPathTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */; };
+		354F4948B74F4834AC2336B4 /* PhotoBackupTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */; };
 		A618251A5F4E493EB2CB8CF2 /* ActivityPopoverTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A618251A5F4E493EB2CB8CF3 /* ActivityPopoverTests.m */; };
+		F01DE5A0C0FFEE0000000001 /* FolderSortTests.m in Sources */ = {isa = PBXBuildFile; fileRef = F01DE5A0C0FFEE0000000002 /* FolderSortTests.m */; };
+		69B3298F38E942719DD27001 /* FilesAccessTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 69B3298F38E942719DD27002 /* FilesAccessTests.m */; };
 		78C48B240B53837A003B002F /* SeafFPIdentifier.m in Sources */ = {isa = PBXBuildFile; fileRef = AEAF14322A9ECA9761843E89 /* SeafFPIdentifier.m */; };
 		802DCB31045AA4739B30E9C3 /* SeafGridCell.m in Sources */ = {isa = PBXBuildFile; fileRef = 7AE4155C45EE03AE3C5A516F /* SeafGridCell.m */; };
 		820A5E7542F358391F6000B6 /* SeafFileProviderDomainManager.m in Sources */ = {isa = PBXBuildFile; fileRef = 1CFBA8070DCB6B96AF049A56 /* SeafFileProviderDomainManager.m */; };
@@ -1342,8 +1347,13 @@
 		BAFF000000000000FFFE0002 /* SeafPhotoHeroAnimator.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SeafPhotoHeroAnimator.h; sourceTree = "<group>"; };
 		BAFF000000000000FFFE0003 /* SeafPhotoHeroAnimator.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SeafPhotoHeroAnimator.m; sourceTree = "<group>"; };
 		BB1C4D732B254AED923F64A5 /* IPadLayoutTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = IPadLayoutTests.m; sourceTree = "<group>"; };
+		A7E1C0DE5EAF1EB0057E5702 /* WikiWebViewTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = WikiWebViewTests.m; sourceTree = "<group>"; };
 		A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = ActivityPreviewTests.m; sourceTree = "<group>"; };
+		53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = DirectoryPathTests.m; sourceTree = "<group>"; };
+		354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = PhotoBackupTests.m; sourceTree = "<group>"; };
 		A618251A5F4E493EB2CB8CF3 /* ActivityPopoverTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = ActivityPopoverTests.m; sourceTree = "<group>"; };
+		F01DE5A0C0FFEE0000000002 /* FolderSortTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = FolderSortTests.m; sourceTree = "<group>"; };
+		69B3298F38E942719DD27002 /* FilesAccessTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = FilesAccessTests.m; sourceTree = "<group>"; };
 		BF76AF3BE2E771F9FCEBB153 /* SeafFPExtension.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = SeafFPExtension.m; sourceTree = "<group>"; };
 		C0045184901E794C34CDAA90 /* SeafSceneDelegate.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = SeafSceneDelegate.m; sourceTree = "<group>"; };
 		C13ECBB3BA090DCC9DE16F17 /* SeafShareDestinationViewController.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = SeafShareDestinationViewController.m; sourceTree = "<group>"; };
@@ -1571,8 +1581,13 @@
 			isa = PBXGroup;
 			children = (
 				BB1C4D732B254AED923F64A5 /* IPadLayoutTests.m */,
+				A7E1C0DE5EAF1EB0057E5702 /* WikiWebViewTests.m */,
 				A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */,
+				53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */,
+				354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */,
 				A618251A5F4E493EB2CB8CF3 /* ActivityPopoverTests.m */,
+				F01DE5A0C0FFEE0000000002 /* FolderSortTests.m */,
+				69B3298F38E942719DD27002 /* FilesAccessTests.m */,
 			);
 			path = seafileTests;
 			sourceTree = "<group>";
@@ -3744,8 +3759,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				78139AE17AA4FF6B02B6034D /* IPadLayoutTests.m in Sources */,
+				A7E1C0DE5EAF1EB0057E5701 /* WikiWebViewTests.m in Sources */,
 				A618251A5F4E493EB2CB8CF0 /* ActivityPreviewTests.m in Sources */,
+				53EC99E80C4D4ABFAD7CDE54 /* DirectoryPathTests.m in Sources */,
+				354F4948B74F4834AC2336B4 /* PhotoBackupTests.m in Sources */,
 				A618251A5F4E493EB2CB8CF2 /* ActivityPopoverTests.m in Sources */,
+				F01DE5A0C0FFEE0000000001 /* FolderSortTests.m in Sources */,
+				69B3298F38E942719DD27001 /* FilesAccessTests.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -3966,7 +3986,7 @@
 				INFOPLIST_FILE = "seafile/Supporting Files/seafile-appstore-Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LIBRARY_SEARCH_PATHS = "$(inherited)";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				PRODUCT_BUNDLE_IDENTIFIER = com.seafile.seafilePro;
 				PRODUCT_NAME = SeafilePro;
 				PROVISIONING_PROFILE = "";
@@ -4005,7 +4025,7 @@
 				INFOPLIST_FILE = "seafile/Supporting Files/seafile-appstore-Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LIBRARY_SEARCH_PATHS = "$(inherited)";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				PRODUCT_BUNDLE_IDENTIFIER = com.seafile.seafilePro;
 				PRODUCT_NAME = SeafilePro;
 				PROVISIONING_PROFILE = "";
@@ -4047,7 +4067,7 @@
 				INFOPLIST_FILE = "$(SRCROOT)/SeafFileProvider/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../../Frameworks";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.seafile.seafilePro.$(PRODUCT_NAME:rfc1034identifier)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -4084,7 +4104,7 @@
 				INFOPLIST_FILE = "$(SRCROOT)/SeafFileProvider/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../../Frameworks";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.seafile.seafilePro.$(PRODUCT_NAME:rfc1034identifier)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -4131,7 +4151,7 @@
 				INFOPLIST_FILE = SeafAction/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.seafile.seafilePro.SeafAction;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -4173,7 +4193,7 @@
 				INFOPLIST_FILE = SeafAction/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.seafile.seafilePro.SeafAction;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -4371,7 +4391,7 @@
 				INFOPLIST_FILE = SeafFileProviderActionsUI/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.seafile.seafilePro.FileProviderActionsUI;
@@ -4410,7 +4430,7 @@
 				INFOPLIST_FILE = SeafFileProviderActionsUI/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.seafile.seafilePro.FileProviderActionsUI;
@@ -4455,7 +4475,7 @@
 				INFOPLIST_FILE = SeafShare/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.seafile.seafilePro.SeafShare;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -4497,7 +4517,7 @@
 				INFOPLIST_FILE = SeafShare/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				MARKETING_VERSION = 4.0.10;
+				MARKETING_VERSION = 4.0.11;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = com.seafile.seafilePro.SeafShare;
 				PRODUCT_NAME = "$(TARGET_NAME)";

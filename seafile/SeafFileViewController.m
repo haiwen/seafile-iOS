@@ -167,6 +167,7 @@ static BOOL SeafEntriesMatchForPreview(id entry, id previewItem)
 @property (strong, retain) NSArray *thumbs;// Array of thumbnail entries.
 @property SeafUploadFile *ufile; // The file being uploaded.
 @property (nonatomic, strong) NSArray *allItems;// All items in the current directory.
+@property (nonatomic, copy) NSString *allItemsSortKey;// Sort order allItems was fetched with.
 
 //@property (nonatomic, strong) NSMutableDictionary *expandedSections; // Dictionary to store expanded sections
 
@@ -493,7 +494,6 @@ static BOOL SeafEntriesMatchForPreview(id entry, id previewItem)
 
 /// Template glyph sizing; the system owns bar item placement.
 static const CGFloat kNavBarIconGlyphSize = 20.0;
-static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 
 - (UIImage *)navBarTemplateImageNamed:(NSString *)imageName {
     UIImage *img = [[UIImage imageNamed:imageName] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
@@ -516,7 +516,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 
 - (UIImage *)navBarIconImageNamed:(NSString *)imageName {
     if ([self usesGlassSidebarChrome]) {
-        NSString *symbol = @{@"fileNav_search": @"magnifyingglass", @"more": @"ellipsis"}[imageName];
+        NSString *symbol = @{@"fileNav_search": @"magnifyingglass", @"nav_more": @"ellipsis"}[imageName];
         UIImage *image = symbol ? [UIImage systemImageNamed:symbol] : nil;
         if (image) return image;
     }
@@ -531,13 +531,10 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 }
 
 - (UIImage *)viewModeBarButtonSymbol {
-    NSString *name = self.gridModeEnabled ? @"list.bullet" : @"square.grid.2x2";
     if ([self usesGlassSidebarChrome]) {
-        return [UIImage systemImageNamed:name];
+        return [UIImage systemImageNamed:self.gridModeEnabled ? @"list.bullet" : @"square.grid.2x2"];
     }
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:kNavBarViewModeGlyphSize
-                                                                                          weight:UIImageSymbolWeightRegular];
-    return [UIImage systemImageNamed:name withConfiguration:config];
+    return [self navBarTemplateImageNamed:self.gridModeEnabled ? @"nav_list_view" : @"nav_grid_view"];
 }
 
 - (UIBarButtonItem *)makeViewModeBarButtonItem {
@@ -554,6 +551,21 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
         ? NSLocalizedString(@"Switch to List View", @"Seafile")
         : NSLocalizedString(@"Switch to Grid View", @"Seafile");
     self.viewModeItem.accessibilityLabel = self.viewModeItem.title;
+}
+
+// Inset Search and More equally with or without the view-mode button between them.
+- (void)updateDirectoryBarIconInsets {
+    if (@available(iOS 26.0, *)) {
+        if (!self.searchItem || [self usesGlassSidebarChrome]) return;
+
+        CGFloat inset = [self hasVerticalBar] ? 0.0 : 3.0;
+        if (self.traitCollection.layoutDirection == UITraitEnvironmentLayoutDirectionRightToLeft) {
+            inset = -inset;
+        }
+        if (self.editItem.imageInsets.left == inset) return;
+        self.editItem.imageInsets = UIEdgeInsetsMake(0, inset, 0, -inset);
+        self.searchItem.imageInsets = UIEdgeInsetsMake(0, -inset, 0, inset);
+    }
 }
 
 - (void)toggleViewMode:(id)sender {
@@ -627,6 +639,13 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
     if (self.gridModeEnabled != preferredGrid) {
         self.gridModeEnabled = preferredGrid;
         [self applyViewMode];
+    }
+
+    // The sort order is shared by every folder. If it was changed on a page further down,
+    // this page still lists items in the old order; re-sort it on the way back.
+    if (_directory && _allItems && self.allItemsSortKey
+        && ![self.allItemsSortKey isEqualToString:[_directory currentSortKey]]) {
+        [self reloadTable];
     }
 
     // UIViewController no longer provides UITableViewController's
@@ -787,7 +806,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
     // lets long titles appear centered before shifting to fit the buttons.
     self.doneItem = [SeafNavigationBarStyler createCloseButtonWithTarget:self action:@selector(editDone:)];
     self.doneItem.accessibilityIdentifier = @"directory_exit_selection_button";
-    self.editItem = [self makeNavBarIconItemWithImageName:@"more" action:@selector(editSheet:)];
+    self.editItem = [self makeNavBarIconItemWithImageName:@"nav_more" action:@selector(editSheet:)];
     if ([self usesGlassSidebarChrome]) {
         // A system menu (Liquid Glass, symbols) instead of the custom action sheet.
         self.editItem.target = nil;
@@ -831,6 +850,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
         [items addObject:self.searchItem];
     }
     self.rightItems = items;
+    [self updateDirectoryBarIconInsets];
 
     _selectNoneItem = [[SeafEditNavRightItem alloc] initWithTitle:NSLocalizedString(@"Select All", @"Seafile") imageName:@"ic_checkbox_unchecked" target:self action:@selector(selectAll:)];
 
@@ -874,6 +894,8 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
         @[S_NEWFILE, S_MKDIR, S_MKLIB],
         @[S_SORT_NAME, S_SORT_MTIME],
     ];
+    // The menu is rebuilt each time it opens, so the check follows the current sort order.
+    NSString *selectedSort = [SeafActionsManager selectedSortTitle:self.directory];
     NSMutableArray<UIMenuElement *> *sections = [NSMutableArray array];
     @weakify(self);
     for (NSArray<NSString *> *group in groups) {
@@ -882,10 +904,14 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
             if (![titles containsObject:title]) continue;
             NSString *symbol = symbols[title];
             UIImage *image = symbol ? [UIImage systemImageNamed:symbol] : nil;
-            [actions addObject:[UIAction actionWithTitle:title image:image identifier:nil handler:^(__kindof UIAction *action) {
+            UIAction *action = [UIAction actionWithTitle:title image:image identifier:nil handler:^(__kindof UIAction *action) {
                 @strongify(self);
                 [self handleAction:title];
-            }]];
+            }];
+            if ([title isEqualToString:selectedSort]) {
+                action.state = UIMenuElementStateOn;
+            }
+            [actions addObject:action];
         }
         if (actions.count == 0) continue;
         [sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
@@ -904,6 +930,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 
 - (void)viewWillLayoutSubviews {
     [super viewWillLayoutSubviews];
+    [self updateDirectoryBarIconInsets];
     [self.loadingView updatePosition];
 }
 
@@ -1424,6 +1451,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 {
     if (!_allItems) {
         _allItems = _directory.allItems;
+        self.allItemsSortKey = [_directory currentSortKey];
     }
     return _allItems;
 }
@@ -1610,6 +1638,8 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
         });
     }
 
+    // Rebuild the photo browser from the same fresh listing as the file rows.
+    _allItems = nil;
     [self initSeafPhotos];
     for (SeafUploadFile *file in _directory.uploadFiles) {
         file.delegate = self;
@@ -1959,7 +1989,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                                 [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Delete success", @"Seafile")];
                                 [self.directory loadContent:YES];
                             } else {
-                                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+                                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
                                 [SVProgressHUD showErrorWithStatus:errMsg];
                             }
                         }];
@@ -2037,7 +2067,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 // Refresh directory
                 [self.directory loadContent:YES];
             } else {
-                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to create folder", @"Seafile");
+                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to create folder", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:errMsg];
                 // If you want to retry, you can pop up the input box again here
             }
@@ -2100,7 +2130,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Create file success", @"Seafile")];
                 [self.directory loadContent:YES];
             } else {
-                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to create file", @"Seafile");
+                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to create file", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:errMsg];
             }
         }];
@@ -2146,7 +2176,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                     [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Rename file success", @"Seafile")];
                     [self.directory loadContent:YES];
                 } else {
-                    NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to rename file", @"Seafile");
+                    NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to rename file", @"Seafile")];
                     [SVProgressHUD showErrorWithStatus:errMsg];
                 }
             }];
@@ -2161,7 +2191,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                     [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Rename file success", @"Seafile")];
                     [self.directory loadContent:YES];
                 } else {
-                    NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to rename file", @"Seafile");
+                    NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to rename file", @"Seafile")];
                     [SVProgressHUD showErrorWithStatus:errMsg];
                 }
             }];
@@ -2542,7 +2572,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
             // It's important that masterVc reloads its content to reflect the deletion.
             [self.directory loadContent:YES];
         } else {
-            NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+            NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
             [SVProgressHUD showErrorWithStatus:errMsg];
         }
         // Call the provided completion handler
@@ -2565,7 +2595,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 // It's important that masterVc reloads its content to reflect the deletion.
                 [self.directory loadContent:YES];
             } else {
-                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:errMsg];
             }
             // Call the provided completion handler
@@ -2589,7 +2619,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Delete success", @"Seafile")];
                 [self.directory loadContent:YES];
             } else {
-                NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+                NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:errMsg];
             }
         }];
@@ -2756,8 +2786,8 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
 
             if (!agg) {
                 // Real network/API error
-                NSString *msg = error.localizedDescription
-                                ?: NSLocalizedString(@"Failed to load file profile", @"Seafile");
+                NSString *msg = [Utils userFacingMessageForError:error
+                                fallback:NSLocalizedString(@"Failed to load file profile", @"Seafile")];
                 [SVProgressHUD showErrorWithStatus:msg];
                 return;
             }
@@ -3452,7 +3482,7 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                             self.directory.repoId, self.directory.path,
                             dstDir.repoId, dstDir.path,
                             entries, error);
-                    [SVProgressHUD showErrorWithStatus:error.localizedDescription];
+                    [SVProgressHUD showErrorWithStatus:[Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to move files", @"Seafile")]];
                 }
             }];
     }
@@ -3679,8 +3709,12 @@ static const CGFloat kNavBarViewModeGlyphSize = 17.0;
                 if (!_directory.hasCache) {
                     [self dismissLoadingView];
                     [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to load files", @"Seafile")];
-                } else
+                } else if (self.viewIfLoaded.window &&
+                           !([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled)) {
+                    [SVProgressHUD showInfoWithStatus:NSLocalizedString(@"Refresh failed. Showing cached files. Please try again later.", @"Seafile")];
+                } else {
                     [SVProgressHUD dismiss];
+                }
                 break;
             case STATE_MKLIB:
                 [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to create library", @"Seafile")];
@@ -4740,7 +4774,7 @@ typedef NS_ENUM(NSInteger, ToolButtonTag) {
                          [SVProgressHUD showSuccessWithStatus:NSLocalizedString(@"Delete success", @"Seafile")];
                          [self.directory loadContent:YES];
                      } else {
-                         NSString *errMsg = error.localizedDescription ?: NSLocalizedString(@"Failed to delete files", @"Seafile");
+                         NSString *errMsg = [Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to delete files", @"Seafile")];
                          [SVProgressHUD showErrorWithStatus:errMsg];
                      }
                  }];

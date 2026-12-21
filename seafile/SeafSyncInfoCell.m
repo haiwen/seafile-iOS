@@ -11,6 +11,7 @@
 #import "FileSizeFormatter.h"
 #import "UIImage+FileType.h"
 #import "SeafUploadFileModel.h"
+#import "SeafUploadStatus.h"
 
 @interface SeafSyncInfoCell ()
 @property (weak, nonatomic) IBOutlet NSLayoutConstraint *sizeLabelLeftConstraint;
@@ -86,7 +87,7 @@
             self.statusLabel.text = NSLocalizedString(@"Completed", @"Seafile");
             self.sizeLabel.text = [FileSizeFormatter stringFromLongLong:ufile.filesize];
         } else {
-            self.statusLabel.text = [NSString stringWithFormat:NSLocalizedString(@"Waiting to upload", @"Seafile"), @""];
+            self.statusLabel.text = SeafWaitingToUploadText();
         }
     }
 }

@@ -219,7 +219,7 @@ static CGFloat const kMkLibCenteredLayoutMinimumWidth = 520.0;
     [self.formStackView addArrangedSubview:encryptionRow];
     [self.formStackView setCustomSpacing:23.0 afterView:self.nameTextField];
 
-    self.passwordTextField = (UITextField *)[self createStyledTextFieldWithPlaceholder:NSLocalizedString(@"Password (at least 8 characters)", @"Password Placeholder") isPassword:YES];
+    self.passwordTextField = (UITextField *)[self createStyledTextFieldWithPlaceholder:NSLocalizedString(@"Password (at least 4 characters)", @"Password Placeholder") isPassword:YES];
     self.passwordTextField.secureTextEntry = YES;
     self.passwordVisibilityButton = [self createPasswordVisibilityButtonForTextField:self.passwordTextField];
     self.passwordTextField.rightView = self.passwordVisibilityButton;
@@ -419,8 +419,8 @@ static CGFloat const kMkLibCenteredLayoutMinimumWidth = 520.0;
             [self showAlertWithTitle:NSLocalizedString(@"Password must not be empty", @"Seafile")];
             return;
         }
-        if (pwd.length < 4) { // As per image, assuming min length is 4
-            [self showAlertWithTitle:NSLocalizedString(@"Password must at least 4 characters", @"Seafile")];
+        if (pwd.length < 4) {
+            [self showAlertWithTitle:NSLocalizedString(@"Password must be at least 4 characters long", @"Seafile")];
             return;
         }
         if (![pwd isEqualToString:pwdRepeat]) {

@@ -18,6 +18,7 @@
 #import "SeafDataTaskManager.h"
 #import "SeafInputItemsProvider.h"
 #import "SeafUploadFileModel.h"
+#import "SeafResumableUploadStore.h"
 #import "SeafStorage.h"
 #import "SeafGlobal.h"
 #import "SeafRepos.h"
@@ -922,7 +923,24 @@ typedef NS_ENUM(NSInteger, SeafShareTab) {
         if (!strongSelf) return;
         [strongSelf.uploadProgressVC dismissViewControllerAnimated:YES completion:^{
             strongSelf.uploadProgressVC = nil;
-            [SeafDataTaskManager.sharedObject cancelAllUploadTasks:strongSelf.uploadDirectory.connection];
+            NSMutableArray<NSString *> *cancelledTaskIds = [NSMutableArray array];
+            for (SeafUploadFile *ufile in strongSelf.ufiles) {
+                ufile.model.userCancelled = YES;
+                if (ufile.model.taskId.length > 0) {
+                    [cancelledTaskIds addObject:ufile.model.taskId];
+                }
+            }
+            if (cancelledTaskIds.count > 0) {
+                [[SeafResumableUploadStore sharedStore] abandonTaskIds:cancelledTaskIds reason:@"user-cancelled-share"];
+            }
+            for (SeafUploadFile *ufile in strongSelf.ufiles) {
+                SeafConnection *conn = ufile.udir.connection ?: strongSelf.uploadDirectory.connection;
+                if (conn) {
+                    [SeafDataTaskManager.sharedObject removeUploadTask:ufile forAccount:conn];
+                }
+                [SeafDataTaskManager.sharedObject removeUploadFileTaskInStorage:ufile];
+                [ufile cleanup];
+            }
             [strongSelf done];
         }];
     };

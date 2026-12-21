@@ -9,6 +9,7 @@
 #import "SeafDir.h"
 #import "SeafUploadFile.h"
 #import "SeafUploadFileModel.h"
+#import "SeafUploadStatus.h"
 #import "SeafTheme.h"
 #import "UIImage+FileType.h"
 
@@ -494,7 +495,7 @@ static const NSInteger kTitleMaxLines = 2;
     } else {
         self.progressView.hidden = YES;
         [self setStatusVisible:NO downloading:NO];
-        self.accessibilityStatusText = NSLocalizedString(@"Waiting to upload", @"Seafile");
+        self.accessibilityStatusText = SeafWaitingToUploadText();
     }
     [self refreshAccessibility];
 }

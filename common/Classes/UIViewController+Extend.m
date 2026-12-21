@@ -292,45 +292,43 @@
 
 - (void)checkTouchId:(void (^)(bool success))handler cancelHandler:(void (^ __nullable)(void))cancelHandler
 {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self checkTouchId:handler cancelHandler:cancelHandler];
+        });
+        return;
+    }
+
     NSError *error = nil;
-    LAContext *context = [[LAContext alloc] init];
+    // Each request owns its context until its asynchronous reply, including cancellation.
+    __block LAContext *context = [[LAContext alloc] init];
     if (![context canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&error]) {
-        Warning("TouchID unavailable: %@", error);
-        if (context.biometryType == LABiometryTypeFaceID) {
-            [self alertWithTitle:STR_19];
-        } else {
-            [self alertWithTitle:STR_15];
-        }
-        
+        Warning("TouchID unavailable: domain=%@ code=%ld error=%@", error.domain, (long)error.code, error);
+        [self alertWithTitle:context.biometryType == LABiometryTypeFaceID ? STR_19 : STR_15];
         return handler(false);
     }
 
     [context evaluatePolicy:LAPolicyDeviceOwnerAuthentication
             localizedReason:STR_17
                       reply:^(BOOL success, NSError *error) {
-                          if (error && error.code == LAErrorUserCancel) {
-                              Debug("Canceld by user.");
-                              // The reply runs on a private queue; hop to main for any UI work.
-                              if (cancelHandler) {
-                                  dispatch_async(dispatch_get_main_queue(), ^{
-                                      cancelHandler();
-                                  });
-                              }
-                              return;
-                          }
-                          if (success)
-                              return handler(true);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            context = nil;
+            if (success) {
+                return handler(true);
+            }
 
-                          if (error && error.code == LAErrorAuthenticationFailed) {
-                              Warning("Failed to evaluate TouchID: %@", error);
-                              [self alertWithTitle:STR_18];
-                              return handler(false);
-                          }
+            BOOL isLAError = [error.domain isEqualToString:LAErrorDomain];
+            if (isLAError && error.code == LAErrorUserCancel) {
+                Debug("Local authentication cancelled by user.");
+                if (cancelHandler) cancelHandler();
+                return;
+            }
 
-                          Warning("Failed to evaluate TouchID: %@", error);
-                          [self alertWithTitle:STR_16];
-                          return handler(false);
-                      }];
+            Warning("Failed to evaluate TouchID: domain=%@ code=%ld error=%@", error.domain, (long)error.code, error);
+            [self alertWithTitle:isLAError && error.code == LAErrorAuthenticationFailed ? STR_18 : STR_16];
+            handler(false);
+        });
+    }];
 }
 
 - (UIAlertController *)generateAlert:(NSArray *)arr withTitle:(NSString *)title handler:(void (^ __nullable)(UIAlertAction *action))handler

@@ -7,14 +7,18 @@
 //
 
 #import "SeafBase.h"
+#import "SeafPreView.h"
 @class SeafUploadFile;
 @class SeafFile;
+
+typedef NSString * _Nullable (^SeafDirNameLookup)(NSString * _Nonnull name);
 
 /**
  * @class SeafDir
  * @discussion Represents a directory in the Seafile server, allowing navigation and management of its contents.
+ * Sortable by name and mtime like files, so folders follow the selected sort order.
  */
-@interface SeafDir : SeafBase
+@interface SeafDir : SeafBase <SeafSortable>
 
 /**
  * Initializes a new instance of the directory with the specified details.
@@ -82,6 +86,12 @@
 - (NSString *)configKeyForSort;
 
 /**
+ * The selected sort order, @"NAME" or @"MTIME". It is stored per kind of list, not per
+ * directory, so changing it in one folder applies to every folder.
+ */
+- (NSString *)currentSortKey;
+
+/**
  * Re-sorts the directory items by name.
  */
 - (void)reSortItemsByName;
@@ -106,6 +116,10 @@
 /// Require a directory listing or a server confirmation of already loaded items.
 - (void)loadContentSuccess:(void (^)(SeafDir *dir))success failure:(void (^)(SeafDir *dir, NSError *error))failure
            requireListing:(BOOL)requireListing;
+/// Discard superseded responses before they change the shared directory or its indexes.
+- (void)loadContentSuccess:(void (^ _Nullable)(SeafDir * _Nonnull dir))success
+                  failure:(void (^ _Nullable)(SeafDir * _Nonnull dir, NSError * _Nonnull error))failure
+           requireListing:(BOOL)requireListing shouldApplyResponse:(BOOL (^ _Nullable)(void))shouldApply;
 
 /**
  * Checks if a given name already exists in the directory's items.
@@ -118,6 +132,9 @@
  * Returns the actual filename on server for case-insensitive match.
  */
 - (NSString * _Nullable)actualNameForCaseInsensitiveMatch:(NSString *)name;
+
+/// Builds a lookup against the current listing for callers matching a batch of names.
+- (SeafDirNameLookup _Nonnull)caseInsensitiveNameLookup;
 
 /**
  * Retrieves the array of subdirectories within this directory.

@@ -1073,3 +1073,4 @@
 "System" = "System";
 "Light" = "Light";
 "Dark" = "Dark";
+"Refresh failed. Showing cached files. Please try again later." = "更新できませんでした。キャッシュされたファイルを表示しています。しばらくしてからもう一度お試しください。";

@@ -14,6 +14,7 @@
 #import "SeafNavigationBarStyler.h"
 #import "SeafTheme.h"
 #import "SVProgressHUD.h"
+#import "Utils.h"
 #import <objc/runtime.h>
 
 static NSInteger const kContainerTagBase = 9000;
@@ -1667,8 +1668,8 @@ static NSString *normalizeType(NSString *rawType, NSString *key) {
 - (void)onSaveTapped {
 #if DEBUG
     if ([[NSProcessInfo processInfo].arguments containsObject:@"-UI_TEST_FAIL_PROFILE_SAVE"]) {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Error", @"")
-                                                                      message:NSLocalizedString(@"Save failed", @"")
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Save failed", @"")
+                                                                      message:nil
                                                                preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"OK", @"") style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
@@ -1682,7 +1683,7 @@ static NSString *normalizeType(NSString *rawType, NSString *key) {
     }
     
     if (!self.recordId || self.recordId.length == 0) {
-        [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Missing record ID", @"")];
+        [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Save failed", @"")];
         return;
     }
     
@@ -1712,9 +1713,10 @@ static NSString *normalizeType(NSString *rawType, NSString *key) {
                 [strongSelf dismissViewControllerAnimated:YES completion:nil];
             });
         } else {
-            NSString *msg = error.localizedDescription ?: NSLocalizedString(@"Save failed", @"");
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"Error", @"")
-                                                                          message:msg
+            NSString *fallbackMsg = NSLocalizedString(@"Save failed", @"");
+            NSString *msg = [Utils userFacingMessageForError:error fallback:fallbackMsg];
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:fallbackMsg
+                                                                          message:[msg isEqualToString:fallbackMsg] ? nil : msg
                                                                    preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"OK", @"") style:UIAlertActionStyleDefault handler:nil]];
             [strongSelf presentViewController:alert animated:YES completion:nil];

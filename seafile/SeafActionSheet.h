@@ -69,6 +69,11 @@ typedef NS_ENUM(NSUInteger, SFActionSheetArrowDirection) {
 @property (nonatomic, copy) void (^buttonPressedBlock)(SeafActionSheet *actionSheet, NSIndexPath *indexPath);
 
 /**
+ Titles of buttons shown with a check mark, e.g. the selected sort order. Set before showing.
+ */
+@property (nonatomic, copy) NSArray<NSString *> *checkedTitles;
+
+/**
  Convenience initializer
 
  @param titles titles

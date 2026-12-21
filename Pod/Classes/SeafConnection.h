@@ -23,6 +23,7 @@
 #define HTTP_ERR_REPO_DOWNLOAD_PASSWORD_EXPIRED  400
 
 #define DEFAULT_TIMEOUT 15
+#define DIRECTORY_TIMEOUT 60
 
 #define LARGE_FILE_SIZE 10*1024*1024
 
@@ -50,6 +51,8 @@ BOOL SeafServerTrustIsValid(SecTrustRef _Nonnull serverTrust);
 
 /// Posted when server info is updated; the object is the SeafConnection.
 extern NSNotificationName const SeafServerInfoUpdatedNotification;
+/// UI only. Preparing the camera directory or scanning must not advance the upload queue.
+extern NSNotificationName const SeafPhotoBackupPreparationChangedNotification;
 
 @protocol SeafLoginDelegate <NSObject>
 /**
@@ -129,6 +132,10 @@ extern NSNotificationName const SeafServerInfoUpdatedNotification;
 @property (readonly) BOOL isWikiEnabled;///< Whether wiki should be shown (server supported AND client switch enabled).
 @property (nonatomic) BOOL wikiSwitchEnabled;///< Client-side wiki toggle (persisted per account, default NO).
 @property (readonly) BOOL isNewActivitiesApiSupported;///< Indicates whether the new activities API is supported.
+/// YES when server-info reports a version >= `version` (NO while server-info is unknown).
+- (BOOL)isServerVersionAtLeast:(NSString * _Nonnull)version;
+/// Version from server-info, nil until it has been fetched.
+@property (readonly, nullable) NSString *serverVersion;
 @property (readonly) BOOL isNewThumbnailApiSupported;///< Use /thumbnail/{repo_id}/{size}/{path}: server >= 14.0, or a thumbnail-server answered the ping probe.
 @property (readonly) BOOL isThumbnailServerAvailable;///< Last GET /thumbnail/ping answered "pong" (persisted per account, refreshed with server-info).
 @property (readonly) NSData* _Nullable clientIdentityKey;///< Client identity key for secure communications.
@@ -150,7 +157,14 @@ extern NSNotificationName const SeafServerInfoUpdatedNotification;
 
 @property (readwrite, nonatomic) BOOL autoClearRepoPasswd; ///< Indicates whether to automatically clear repository passwords.
 @property (readwrite, nonatomic) BOOL localDecryptionEnabled;///< Indicates whether local decryption is enabled.
-@property (readwrite, nonatomic) BOOL touchIdEnabled;///< Indicates whether Touch ID is enabled for authentication.
+/// Whether Touch ID / Face ID locks this account. Kept under its own key, written only by
+/// the main app, outside the settings dictionary (issue #562); accounts not changed since
+/// then fall back to the copy in settings, which is still written for older versions.
+@property (readwrite, nonatomic) BOOL touchIdEnabled;
+/// Issue #562: while Touch ID / Face ID is on, still list this account in the Files app and
+/// other apps' file pickers. Default NO. Kept outside the settings dictionary (see
+/// photoBackupPausedKey); setting touchIdEnabled either way resets it to NO.
+@property (readwrite, nonatomic) BOOL allowFilesAppWithTouchId;
 @property (readonly) NSURLCredential *_Nullable clientCred;///< Client credentials for authentication.
 
 @property (assign,nonatomic) BOOL inAutoSync;///< Indicates whether the connection is currently in auto-sync mode.
@@ -215,6 +229,10 @@ extern NSNotificationName const SeafServerInfoUpdatedNotification;
  * @param failure A block that is called if the request fails, returning the request, response, optional JSON data, and an error.
  */
 - (NSURLSessionDataTask *_Nullable)sendRequest:(NSString * _Nonnull)url
+            success:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nonnull response, id _Nonnull JSON))success
+            failure:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nullable response, id _Nullable JSON, NSError * _Nullable error))failure;
+
+- (NSURLSessionDataTask *_Nullable)sendRequest:(NSString * _Nonnull)url timeout:(NSTimeInterval)timeout
             success:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nonnull response, id _Nonnull JSON))success
             failure:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nullable response, id _Nullable JSON, NSError * _Nullable error))failure;
 
@@ -434,6 +452,8 @@ extern NSNotificationName const SeafServerInfoUpdatedNotification;
 
 /**
  * Sets a given attribute in the connection's settings dictionary.
+ * Only this key is merged into the stored settings, so values other processes
+ * saved since this connection loaded its settings are kept.
  * @param anObject The object to store in the settings.
  * @param aKey The key under which to store the object.
  */

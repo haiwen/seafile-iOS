@@ -134,7 +134,7 @@ static NSString *cellIdentifier = @"SeafSyncInfoCell";
 }
 
 - (void)cancelAllUploadTasks {
-    [Utils alertWithTitle:NSLocalizedString(@"Are you sure to cancel all uploading tasks?", @"Seafile") message:nil yes:^{
+    [Utils alertWithTitle:NSLocalizedString(@"Are you sure to cancel all uploading tasks", @"Seafile") message:nil yes:^{
         [SeafDataTaskManager.sharedObject cancelAllUploadTasks:self.connection];
     } no:^{
     } from:self];

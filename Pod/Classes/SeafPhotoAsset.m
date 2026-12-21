@@ -31,8 +31,7 @@
         // Detect Live Photo and extract resources
         [self detectLivePhotoFromAsset:asset];
         
-        // Get the name (must be after Live Photo detection for proper handling)
-        _name = [self assetName:asset];
+        _name = [SeafPhotoAsset nameForAsset:asset];
     }
     return self;
 }
@@ -77,12 +76,10 @@
     }
 }
 
-- (NSString *)assetName:(PHAsset *)asset {
-    NSString *name;
-    if ([asset valueForKey:@"filename"]) {
-        // Private KVC key; same value as the resource filename on supported OS versions.
-        name = [asset valueForKey:@"filename"];
-    } else {
++ (NSString *)nameForAsset:(PHAsset *)asset {
+    // Private KVC key; same value as the resource filename on supported OS versions.
+    NSString *name = [asset valueForKey:@"filename"];
+    if (!name) {
         //it's very slow to get the resource filename
         NSArray *resources = [PHAssetResource assetResourcesForAsset:asset];
         PHAssetResource *resource = resources.firstObject;
@@ -93,7 +90,7 @@
     } else if ([asset respondsToSelector:NSSelectorFromString(@"cloudAssetGUID")] && [asset valueForKey:@"cloudAssetGUID"] && [name containsString:[asset valueForKey:@"cloudAssetGUID"]]) {
         //name of image from icloud: E5DBF99D-E62F-4E29-BCF9-EBC253E3A1C8.PNG
         NSRange range = [name rangeOfString:@"." options:NSBackwardsSearch];
-        if (range.location > 4) {
+        if (range.location != NSNotFound && range.location > 4) {
             name = [self nameFormat:[name substringFromIndex:range.location-4] creationDate:asset.creationDate];
         }
     }
@@ -109,9 +106,14 @@
     return name;
 }
 
-- (NSString *)nameFormat:(NSString *)name creationDate:(NSDate *)date {
-    NSDateFormatter *dateFormatter = [[NSDateFormatter alloc] init];
-    [dateFormatter setDateFormat:@"yyyyMMdd_HHmmss"];
++ (NSString *)nameFormat:(NSString *)name creationDate:(NSDate *)date {
+    NSMutableDictionary *threadDict = [NSThread currentThread].threadDictionary;
+    NSDateFormatter *dateFormatter = threadDict[@"SeafPhotoAsset.nameDateFormatter"];
+    if (!dateFormatter) {
+        dateFormatter = [[NSDateFormatter alloc] init];
+        [dateFormatter setDateFormat:@"yyyyMMdd_HHmmss"];
+        threadDict[@"SeafPhotoAsset.nameDateFormatter"] = dateFormatter;
+    }
     if (date == nil) {
         date = [NSDate date];
     }

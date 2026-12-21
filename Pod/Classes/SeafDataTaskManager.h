@@ -45,7 +45,7 @@ typedef void(^DownLoadFinshBlock)(id<SeafTask>  _Nonnull task);
 - (void)cancelAllDownloadTasks:(SeafConnection * _Nonnull)conn;
 - (void)cancelAllUploadTasks:(SeafConnection * _Nonnull)conn;
 
-- (SeafAccountTaskQueue * _Nonnull)accountQueueForConnection:(SeafConnection * _Nonnull)connection;
+- (SeafAccountTaskQueue * _Nullable)accountQueueForConnection:(SeafConnection * _Nullable)connection;
 
 - (void)removeThumbTaskFromAccountQueue:(SeafThumb * _Nonnull)thumb;
 

@@ -32,6 +32,7 @@
 #import "SeafPhotoHeroAnimator.h"
 #import "SeafPhotoPagingView.h"
 #import "SeafPhotoPageContainer.h"
+#import "Utils.h"
 
 // Define an enum for toolbar button types
 typedef NS_ENUM(NSInteger, SeafPhotoToolbarButtonType) {
@@ -1454,7 +1455,7 @@ static inline CGFloat seaf_lerp(CGFloat a, CGFloat b, CGFloat t) { return a + (b
     // First, check if the current file is an instance of SeafUploadFile
     if (currentFile && [currentFile isKindOfClass:[SeafUploadFile class]] && (btn.tag != 2)) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil
-                                                                       message:NSLocalizedString(@"Please wait for the image to upload and refresh the list before proceeding.", @"Seafile")
+                                                                       message:NSLocalizedString(@"Please wait for the image to upload and refresh the list before proceeding", @"Seafile")
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"OK", @"Seafile")
                                                   style:UIAlertActionStyleDefault
@@ -1659,7 +1660,7 @@ static inline CGFloat seaf_lerp(CGFloat a, CGFloat b, CGFloat t) { return a + (b
                         [self handleSuccessfulDeletionOfFile:file atOriginalIndex:deletedItemIndex];
                     } else {
                         // Handle deletion failure reported by masterVc
-                        NSString *errMsg = error.localizedDescription ?: [NSString stringWithFormat:NSLocalizedString(@"Failed to delete '%@'", @"Seafile"), file.name];
+                        NSString *errMsg = [Utils userFacingMessageForError:error fallback:[NSString stringWithFormat:NSLocalizedString(@"Failed to delete '%@'", @"Seafile"), file.name]];
                         [SVProgressHUD showErrorWithStatus:errMsg];
                     }
                 }];

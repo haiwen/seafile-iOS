@@ -3,3 +3,12 @@
 CFBundleDisplayName = "SeafilePro";
 
 "NSLocalNetworkUsageDescription" = "Seafile needs to access servers on the local network.";
+
+"NSCameraUsageDescription" = "Seafile uses your camera to take photos and insert them into documents.";
+"NSContactsUsageDescription" = "Seafile needs access to your contacts to back them up.";
+"NSFaceIDUsageDescription" = "Use Face ID to unlock your Seafile account.";
+"NSLocationAlwaysAndWhenInUseUsageDescription" = "Seafile uses significant location changes to resume automatic photo backups in the background.";
+"NSLocationAlwaysUsageDescription" = "Seafile uses significant location changes to resume automatic photo backups in the background.";
+"NSLocationWhenInUseUsageDescription" = "Seafile uses location changes to help resume automatic photo backups.";
+"NSPhotoLibraryAddUsageDescription" = "Seafile needs permission to save photos to your photo library.";
+"NSPhotoLibraryUsageDescription" = "Seafile needs access to your photos and videos to upload and back them up.";

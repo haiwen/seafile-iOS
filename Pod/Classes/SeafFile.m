@@ -123,7 +123,7 @@
     }
     if (self.mpath) {
         if (self.ufile.model.uploading)
-            return [str stringByAppendingFormat:@", %@", NSLocalizedString(@"uploading", @"Seafile")];
+            return [NSString stringWithFormat:NSLocalizedString(@"%@, uploading", @"Seafile"), str];
         else
             return [str stringByAppendingFormat:@", %@", NSLocalizedString(@"modified", @"Seafile")];
     }
@@ -143,7 +143,7 @@
     }
     if (self.mpath) {
         if (self.ufile.uploading)
-            return [str stringByAppendingFormat:@", %@", NSLocalizedString(@"uploading", @"Seafile")];
+            return [NSString stringWithFormat:NSLocalizedString(@"%@, uploading", @"Seafile"), str];
         else
             return [str stringByAppendingFormat:@", %@", NSLocalizedString(@"modified", @"Seafile")];
     }
@@ -546,6 +546,10 @@
         self.ufile.model.editedFileRepoId = self.repoId;
         self.ufile.model.editedFilePath = self.path;
         self.ufile.model.editedFileOid = self.oid;
+        if (self.uploadTaskId.length > 0) {
+            self.ufile.model.taskId = self.uploadTaskId;
+            self.ufile.model.creatorAcknowledgesReceipt = YES;
+        }
         if (self.isFileEditedAgain) {// is edited before upload completed
             self.ufile.model.shouldShowUploadFailure = false;
             self.isFileEditedAgain = false;// reset flag

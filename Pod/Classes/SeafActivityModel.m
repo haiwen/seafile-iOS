@@ -52,7 +52,7 @@
     // Handle clean-up-trash operation first
     if ([opType isEqualToString:@"clean-up-trash"]) {
         if ([days integerValue] > 0) {
-            return [NSString stringWithFormat:NSLocalizedString(@"Removed items older than %@ days from trash", @"Seafile"), days];
+            return [NSString stringWithFormat:NSLocalizedString(@"Removed items older than %ld days from trash", @"Seafile"), (long)[days integerValue]];
         }
         return NSLocalizedString(@"Removed all items from trash", @"Seafile");
     }

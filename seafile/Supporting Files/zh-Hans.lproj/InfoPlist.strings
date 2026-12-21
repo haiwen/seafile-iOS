@@ -3,3 +3,12 @@
 CFBundleDisplayName = "SeafilePro";
 
 "NSLocalNetworkUsageDescription" = "Seafile 需要访问您的本地网络来发现并连接服务器。";
+
+"NSCameraUsageDescription" = "Seafile 需要访问您的相机，以便拍照并插入到文档中。";
+"NSContactsUsageDescription" = "Seafile 需要访问您的通讯录，以便备份联系人。";
+"NSFaceIDUsageDescription" = "使用面容 ID 解锁您的 Seafile 账户。";
+"NSLocationAlwaysAndWhenInUseUsageDescription" = "Seafile 需要在您的位置发生显著变化时恢复后台照片自动备份。";
+"NSLocationAlwaysUsageDescription" = "Seafile 需要在您的位置发生显著变化时恢复后台照片自动备份。";
+"NSLocationWhenInUseUsageDescription" = "Seafile 需要通过位置变化恢复照片自动备份。";
+"NSPhotoLibraryAddUsageDescription" = "Seafile 需要将照片保存到您的相册。";
+"NSPhotoLibraryUsageDescription" = "Seafile 需要访问您的照片和视频，以便上传和备份。";

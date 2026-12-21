@@ -16,6 +16,7 @@
 #import "Debug.h"
 #import "SeafTheme.h"
 #import "SeafNavigationBarStyler.h"
+#import "Utils.h"
 
 @interface SeafShibbolethViewController ()<WKNavigationDelegate, NSURLConnectionDelegate,UINavigationControllerDelegate>
 
@@ -119,7 +120,7 @@
         
         if (error) {
             Debug(@"Failed to retrieve server info: %@", error.localizedDescription);
-            [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to connect to SSO Server Info server", @"Seafile")];
+            [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to connect to SSO 'Server Info' server", @"Seafile")];
         } else {
             Debug(@"Server Info Retrieved Successfully");
             // Process the server's response
@@ -244,7 +245,7 @@
         dispatch_async(dispatch_get_main_queue(), ^{
             if (error) {
                 Warning("Error: %@", error);
-                [SVProgressHUD showErrorWithStatus:error.localizedDescription];
+                [SVProgressHUD showErrorWithStatus:[Utils userFacingMessageForError:error fallback:NSLocalizedString(@"Failed to login", @"Seafile")]];
             } else {
                 NSString *url = self.shibbolethUrl;
                 Debug("Send request: %@", url);

@@ -106,6 +106,25 @@ static SeafRealmManager* instance;
     }];
 }
 
+- (BOOL)updateCachePhotosWithIdentifiers:(NSArray<NSString *> *)identifiers forAccount:(NSString *)account andStatus:(NSString *)status {
+    if (!identifiers.count) return YES;
+    RLMRealm *realm = [RLMRealm defaultRealm];
+    NSError *error = nil;
+    BOOL committed = [realm transactionWithBlock:^{
+        for (NSString *identifier in identifiers) {
+            @autoreleasepool {
+                SeafCachePhoto *photo = [[SeafCachePhoto alloc] init];
+                photo.identifier = identifier;
+                photo.account = account;
+                photo.status = status;
+                [realm addOrUpdateObject:photo];
+            }
+        }
+    } error:&error];
+    if (!committed) Warning("Failed to cache matched photos: %@", error);
+    return committed;
+}
+
 - (NSInteger)numOfCachedPhotosWithStatus:(NSString *)status forAccount:(NSString *)account {
     RLMResults<SeafCachePhoto *> *photos = [SeafCachePhoto objectsWhere:@"status == %@ AND account == %@", status, account];
     Debug("%ld photos whit %@ status in account: %@", photos.count, status, account);
@@ -181,6 +200,21 @@ static SeafRealmManager* instance;
 - (BOOL)isPhotoExistInRealm:(NSString *)identifier forAccount:(NSString *)account{
     RLMResults *results = [SeafCachePhoto objectsWhere:@"identifier == %@ AND account == %@", identifier, account];
     return results.count > 0;
+}
+
+- (NSSet<NSString *> *)cachedPhotoIdentifiersForAccount:(NSString *)account {
+    @autoreleasepool {
+        RLMResults<SeafCachePhoto *> *photos = [SeafCachePhoto objectsWhere:@"account == %@", account];
+        NSMutableSet<NSString *> *identifiers = [NSMutableSet setWithCapacity:photos.count];
+        for (SeafCachePhoto *photo in photos) {
+            @autoreleasepool {
+                if (photo.identifier) {
+                    [identifiers addObject:photo.identifier];
+                }
+            }
+        }
+        return [identifiers copy];
+    }
 }
 
 //V2.9.27 delete the not uploaded photo in realm.
