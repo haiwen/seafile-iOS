@@ -14,8 +14,14 @@
 @implementation SeafThumb
 - (id)initWithSeafFile:(SeafFile *)file
 {
+    return [self initWithSeafFile:file pixelSize:SEAF_THUMB_PIXEL_SIZE];
+}
+
+- (instancetype)initWithSeafFile:(SeafFile *)file pixelSize:(int)pixelSize
+{
     if ((self = [super init])) {
         _file = file;
+        _pixelSize = (pixelSize == 256 || pixelSize == 512 || pixelSize == 1024) ? pixelSize : SEAF_THUMB_PIXEL_SIZE;
     }
     return self;
 }

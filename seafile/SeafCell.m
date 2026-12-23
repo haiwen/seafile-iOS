@@ -8,6 +8,7 @@
 
 #import "SeafCell.h"
 #import "Utils.h"
+#import "SeafDataTaskManager.h"
 #import "SeafTheme.h"
 
 @interface SeafCell ()
@@ -276,12 +277,16 @@
     [self resetCellFile];
 }
 
-// Cancel thumb task, clear cell seafile, and clear cached thumbnail image in memory
+// Cancel only this cell's subscription when present; fall back to legacy cancel for callers without a token.
 - (void)resetCellFile {
-    if (self.cellSeafFile){
+    self.thumbLoadGeneration += 1;
+    if (self.thumbSubscriptionToken) {
+        [[SeafDataTaskManager sharedObject] cancelThumbSubscription:self.thumbSubscriptionToken];
+        self.thumbSubscriptionToken = nil;
+    } else if (self.cellSeafFile) {
         [self.cellSeafFile cancelNotDisplayThumb];
-        self.cellSeafFile = nil;
     }
+    self.cellSeafFile = nil;
 }
 
 - (IBAction)moreButtonTouch:(id)sender {

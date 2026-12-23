@@ -31,6 +31,8 @@ typedef void(^MoreButtonTouchBlock)(NSIndexPath *indexPath);
 @property (nonatomic, copy) MoreButtonTouchBlock moreButtonBlock;
 @property (nonatomic, copy) NSString *imageLoadIdentifier;//Cell identifier is used for asynchronous image loading
 @property (nonatomic, strong) SeafFile *cellSeafFile;
+@property (nonatomic, strong) id thumbSubscriptionToken;
+@property (nonatomic, assign) NSUInteger thumbLoadGeneration;
 @property (nonatomic, assign) BOOL isStarredCell;//to show more button
 
 @property (strong, nonatomic) IBOutlet UIImageView *checkboxImageView;

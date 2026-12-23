@@ -20,6 +20,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Upload entry this cell currently shows. Async icon callbacks must check it,
 /// since an index path can be reassigned to a different upload before they land.
 @property (nonatomic, strong, nullable) SeafUploadFile *cellUploadFile;
+@property (nonatomic, strong, nullable) id thumbSubscriptionToken;
+@property (nonatomic, assign, readonly) int displayedThumbPixelSize;
 @property (nonatomic, assign) BOOL isUserEditing;
 @property (nonatomic, getter=isPreviewSelected) BOOL previewSelected;
 
@@ -34,6 +36,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)configureWithDir:(SeafDir *)dir;
 - (void)configureWithFile:(SeafFile *)file;
+- (void)configureWithFile:(SeafFile *)file allowsThumbFetch:(BOOL)allowsThumbFetch;
 - (void)configureWithUploadFile:(SeafUploadFile *)file
                      completion:(void (^_Nullable)(UIImage * _Nullable image))completion;
 - (void)updateDownloadStatusForFile:(SeafFile *)file waiting:(BOOL)waiting;
@@ -43,6 +46,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Replace the preview image and lay it out for `style`: centered type icon, full-bleed
 /// media (centered crop) or full-bleed document page (cropped from the top).
 - (void)setThumbnailImage:(UIImage *)image style:(SeafThumbPreviewStyle)style;
+- (void)setThumbnailImage:(UIImage *)image
+                    style:(SeafThumbPreviewStyle)style
+                pixelSize:(int)pixelSize
+                 animated:(BOOL)animated;
 
 @end
 

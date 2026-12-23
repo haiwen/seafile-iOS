@@ -35,6 +35,24 @@ typedef void(^DownLoadFinshBlock)(id<SeafTask>  _Nonnull task);
 - (BOOL)addUploadTask:(SeafUploadFile * _Nonnull)ufile;
 - (void)addThumbTask:(SeafThumb * _Nonnull)thumb;
 
+/// Configure main-app per-origin thumbnail concurrency limits (extensions keep legacy queue behavior).
+- (void)configureMainAppThumbnailSchedulerWithMaxConcurrentPerOrigin:(NSUInteger)maxConcurrent
+                                                        maxLongTasks:(NSUInteger)maxLongTasks;
+@property (nonatomic, assign, readonly) BOOL usesOriginThumbnailScheduler;
+@property (nonatomic, assign, readonly) NSUInteger maxConcurrentThumbsPerOrigin;
+@property (nonatomic, assign, readonly) NSUInteger maxConcurrentLongThumbsPerOrigin;
+
+/// Subscribe a UI cell or caller to a thumbnail download at `pixelSize`.
+/// Multiple subscribers for the same file version and size coalesce into one request.
+/// Completion is invoked on the main queue.
+- (id _Nullable)subscribeThumbForFile:(SeafFile * _Nonnull)file
+                            pixelSize:(int)pixelSize
+                             priority:(NSInteger)priority
+                           completion:(void (^ _Nullable)(BOOL success, UIImage * _Nullable image, int pixelSize, BOOL fallbackEligible))completion;
+
+/// Cancel only the subscriber identified by `token`.
+- (void)cancelThumbSubscription:(id _Nullable)token;
+
 - (void)removeUploadTask:(SeafUploadFile * _Nonnull)ufile forAccount:(SeafConnection * _Nonnull)conn;
 
 - (void)startLastTimeUnfinshTaskWithConnection:(SeafConnection *_Nullable)conn;

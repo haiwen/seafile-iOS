@@ -10,6 +10,7 @@
 #import "SecurityUtilities.h"
 #import "Utils.h"
 #import "Debug.h"
+#import "SeafCacheManager.h"
 
 
 #define OBJECTS_DIR @"objects"
@@ -156,6 +157,7 @@ static SeafStorage *object = nil;
     [Utils clearAllFiles:self.editDir];
     [Utils clearAllFiles:self.thumbsDir];
     [Utils clearAllFiles:self.tempDir];
+    [[SeafCacheManager sharedManager] clearThumbMemoryAndFailureCaches];
 }
 
 + (NSString *)uniqueDirUnder:(NSString *)dir identify:(NSString *)identify

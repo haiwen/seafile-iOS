@@ -227,6 +227,9 @@
 - (void)addThumbTask:(SeafThumb * _Nonnull)thumb {
     SeafThumbOperation *operation = [[SeafThumbOperation alloc] initWithSeafFile:thumb.file];
     operation.thumb = thumb;
+    operation.pixelSize = thumb.pixelSize > 0 ? thumb.pixelSize : SEAF_THUMB_PIXEL_SIZE;
+    operation.authGeneration = thumb.file.connection.authGeneration;
+    operation.cacheClearGeneration = [SeafCacheManager sharedManager].thumbCacheClearGeneration;
     [self.thumbQueue addOperation:operation];
 }
 - (void)cancelAllCommentImageTasks
@@ -723,14 +726,16 @@
 - (void)removeThumbTask:(SeafThumb * _Nonnull)thumb {
     SeafFile *file = thumb.file;
     if (!file) return;
-    // Operations are always created from the requesting task's own file object, so
-    // identity is exact. Matching on oid or repo+path instead would also hit
-    // operations owned by a different SeafFile instance for the same path (search
-    // results, starred list, file list all build separate instances); cancelling
-    // those leaves their thumbTaskForQueue set forever, since a cancelled operation
-    // never reports completion, and their thumbnail would never load again.
+    // Match the exact task identity first so cancelling one subscriber/size never
+    // kills a different thumbnail operation for the same SeafFile.
     for (SeafThumbOperation *op in self.thumbQueue.operations) {
-        if (op.file == file) {
+        if (op.thumb == thumb) {
+            [op cancel];
+            return;
+        }
+    }
+    for (SeafThumbOperation *op in self.thumbQueue.operations) {
+        if (op.thumb == nil && op.file == file) {
             [op cancel];
             break;
         }
