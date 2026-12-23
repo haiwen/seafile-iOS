@@ -6,6 +6,7 @@
 //
 
 #import "SeafCacheManager.h"
+#import "SeafCacheManager+Thumb.h"
 #import "SeafRealmManager.h"
 #import "SeafStorage.h"
 #import "SeafFile.h"
@@ -36,6 +37,7 @@
 @property (nonatomic, copy) NSString *fileCachePath;
 @property (nonatomic, copy) NSString *thumbDiskCachePath;
 @property (nonatomic, copy) NSString *imageDiskCachePath; // URL 图片磁盘缓存目录
+@property (nonatomic, assign, readwrite) NSUInteger thumbCacheClearGeneration;
 
 @end
 
@@ -54,6 +56,9 @@
     self = [super init];
     if (self) {
         _cacheQueue = dispatch_queue_create("com.seafile.cacheQueue", DISPATCH_QUEUE_SERIAL);
+        _thumbCacheClearGeneration = 1;
+        _gridHighResThumbEnabled = [Utils isMainApp];
+        _gridHighResThumbForLegacyApiEnabled = YES;
         // Built eagerly rather than lazily: thumbs are read on the main queue and
         // written from background warming, so a lazy getter could build two caches
         // and silently drop whichever one loses the race.
@@ -83,6 +88,14 @@
                                                    object:nil];
     }
     return self;
+}
+
+- (void)clearThumbMemoryAndFailureCaches {
+    @synchronized (self) {
+        _thumbCacheClearGeneration += 1;
+    }
+    [self.thumbMemoryCache removeAllObjects];
+    [self clearAllThumbFailureRecords];
 }
 
 - (void)handleMemoryWarning:(NSNotification *)notification {
@@ -164,6 +177,11 @@
         }
         if (completion) completion(image);
     }];
+}
+
+- (void)enqueueThumbDiskBlock:(dispatch_block_t)block {
+    if (!block) return;
+    [self.thumbWarmQueue addOperationWithBlock:block];
 }
 
 - (NSUInteger)costForImage:(UIImage *)image {

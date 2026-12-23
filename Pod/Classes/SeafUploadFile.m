@@ -22,6 +22,8 @@
 #import "SeafStorage.h"
 #import "SeafRealmManager.h"
 #import "SeafResumableUploadStore.h"
+#import "SeafCacheManager.h"
+#import "SeafCacheManager+Thumb.h"
 
 
 
@@ -536,6 +538,15 @@
 
 - (void)uploadComplete:(NSString *)oid error:(NSError *)error
 {
+    // Capture local image bytes before cleanup/delegate can remove self.lpath so
+    // the freshly uploaded photo immediately lands in `{oid}-512px` grid cache.
+    NSData *localImageData = nil;
+    if (!error && oid.length > 0 && [self isImageFile] && self.lpath.length > 0 && [Utils fileExistsAtPath:self.lpath]) {
+        localImageData = [NSData dataWithContentsOfFile:self.lpath options:NSDataReadingMappedIfSafe error:nil];
+    }
+    if (localImageData.length > 0) {
+        [[SeafCacheManager sharedManager] seedGridThumbFromLocalImageData:localImageData forOid:oid];
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.completionBlock) { // It seems this can be removed
             self.completionBlock(self, oid, error);

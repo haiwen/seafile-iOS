@@ -90,19 +90,32 @@ static void SeafThumbReleasePathGenerationIfOwned(NSString *path, NSInteger gene
     }
 }
 
+static const NSInteger kSeafThumbMaxBusyRetriesForFallback = 2;
+
 typedef NS_ENUM(NSInteger, SeafThumbFailureKind) {
-    SeafThumbFailureNone,       ///< Not recorded: offline, cancelled, DNS and the like.
-    SeafThumbFailurePermanent,  ///< 4xx other than 400/408/429: this version cannot be thumbnailed.
-    SeafThumbFailureCounted,    ///< 400, 500 and other 5xx: short backoff, given up after a few.
-    SeafThumbFailureBusy,       ///< 408/429/502/503/504, request timeout: short backoff, never counted.
+    SeafThumbFailureNone,         ///< Not recorded: offline, cancelled, DNS and the like.
+    SeafThumbFailureAuth401,      ///< 401: account-scoped short backoff; never permanent, never logs out.
+    SeafThumbFailureForbidden403, ///< 403: file-scoped short backoff; never permanent.
+    SeafThumbFailurePermanent,    ///< 404/415 and other non-auth 4xx: this version cannot be thumbnailed.
+    SeafThumbFailureCounted,      ///< 400, 500 and other 5xx: short backoff, given up after a few.
+    SeafThumbFailureBusy,         ///< 408/429/502/503/504, request timeout: backoff with capped retry count.
 };
 
-/// How SeafCacheManager+Thumb should remember this failure. Busy means the
-/// server is still working: thumbnail-server answers 503 when its generation
-/// queue is full and keeps generating regardless, and a request timeout means it
-/// was still waiting on that queue, so the next try a few seconds later usually
-/// succeeds. 400 stays counted: thumbnail-server sends it both for its own 60s
-/// generation timeout and for unsupported types, and the latter must stop.
+/// Parse numeric Retry-After seconds from an HTTP response header (0 if absent/non-numeric).
+static NSTimeInterval SeafThumbRetryAfterFromResponse(NSHTTPURLResponse *httpResp)
+{
+    if (!httpResp) return 0;
+    id value = [httpResp valueForHTTPHeaderField:@"Retry-After"];
+    if (![value isKindOfClass:[NSString class]]) return 0;
+    NSString *trimmed = [(NSString *)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return 0;
+    double seconds = [trimmed doubleValue];
+    return seconds > 0 ? seconds : 0;
+}
+
+/// How SeafCacheManager+Thumb should remember this failure.
+/// 401/403 are kept non-permanent so transient auth or permission glitches recover
+/// without banning the file version forever or forcing a global logout.
 static SeafThumbFailureKind SeafThumbClassifyFailure(NSHTTPURLResponse *httpResp, NSError *error)
 {
     if (httpResp == nil) {
@@ -111,6 +124,10 @@ static SeafThumbFailureKind SeafThumbClassifyFailure(NSHTTPURLResponse *httpResp
     }
     NSInteger status = httpResp.statusCode;
     switch (status) {
+        case 401:
+            return SeafThumbFailureAuth401;
+        case 403:
+            return SeafThumbFailureForbidden403;
         case 408: case 429: case 502: case 503: case 504:
             return SeafThumbFailureBusy;
         case 400:
@@ -126,6 +143,10 @@ static SeafThumbFailureKind SeafThumbClassifyFailure(NSHTTPURLResponse *httpResp
 {
     if (self = [super init]) {
         _file = file;
+        _pixelSize = SEAF_THUMB_PIXEL_SIZE;
+        _authGeneration = 0;
+        _cacheClearGeneration = 0;
+        _skipsLegacyFileCallback = NO;
         _executing = NO;
         _finished = NO;
         _taskList = [NSMutableArray array];
@@ -162,15 +183,15 @@ static SeafThumbFailureKind SeafThumbClassifyFailure(NSHTTPURLResponse *httpResp
     [self clearTaskList];
     
     if (self.isCancelled) {
-        [self completeOperation];
+        [self finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
         return;
     }
 
-    // Check network availability when the operation starts
-    // Ensure file, connection, and sessionMgr are valid
-    if (!self.file || !self.file.connection || !self.file.connection.sessionMgr || !self.file.connection.sessionMgr.reachabilityManager.isReachable) {
-        Debug(@"[SeafThumbOperation] Network is not available or connection/session manager is invalid at start for: %@", self.file ? self.file.name : @"unknown file");
-        [self finishDownloadThumbOperation:NO]; // Marks failure and completes operation
+    // Check network availability via sessionMgr (shared reachability monitor) and
+    // verify the dedicated thumbSessionMgr exists before issuing the download.
+    if (!self.file || !self.file.connection || !self.file.connection.thumbSessionMgr || !self.file.connection.sessionMgr.reachabilityManager.isReachable) {
+        Debug(@"[SeafThumbOperation] Network is not available or connection/thumbSessionMgr is invalid at start for: %@", self.file ? self.file.name : @"unknown file");
+        [self finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
         return;
     }
 
@@ -194,7 +215,7 @@ static SeafThumbFailureKind SeafThumbClassifyFailure(NSHTTPURLResponse *httpResp
         running = _executing && !_operationCompleted;
     }
     if (running) {
-        [self completeOperation];
+        [self finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
     }
 }
 
@@ -234,161 +255,223 @@ static SeafThumbFailureKind SeafThumbClassifyFailure(NSHTTPURLResponse *httpResp
 {
     SeafConnection *connection = self.file.connection;
     SeafRepo *repo = [connection getRepo:self.file.repoId];
+    int targetSize = (self.pixelSize == 256 || self.pixelSize == 512 || self.pixelSize == 1024) ? self.pixelSize : SEAF_THUMB_PIXEL_SIZE;
+    NSUInteger authGen = self.authGeneration > 0 ? self.authGeneration : connection.authGeneration;
+    NSUInteger clearGen = self.cacheClearGeneration > 0 ? self.cacheClearGeneration : [SeafCacheManager sharedManager].thumbCacheClearGeneration;
+    self.pixelSize = targetSize;
+    self.authGeneration = authGen;
+    self.cacheClearGeneration = clearGen;
+
     BOOL needsLongerTimeout = [Utils isServerThumbDocumentFile:self.file.name] || [Utils isServerThumbVideoFile:self.file.name];
     if (repo.encrypted) {
-        [self finishDownloadThumbOperation:NO];
+        [self finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
         return;
     }
-    // The request size is fixed inside buildThumbnailRequestPathForFile:. The
-    // screen-scale suffix on the on-disk path below is only a cache key.
-    NSString *thumburl = [connection buildThumbnailRequestPathForFile:self.file];
+    // Both the request URL size and the on-disk cache suffix are parameterized by `targetSize`
+    // (256 for list/default, 512 for eligible grid photos).
+    NSString *thumburl = [connection buildThumbnailRequestPathForFile:self.file pixelSize:targetSize];
     NSURLRequest *downloadRequest = [connection buildRequest:thumburl method:@"GET" form:nil];
     NSMutableURLRequest *mutableDownloadRequest = [downloadRequest mutableCopy];
     // PDF/sdoc/video thumbnail generation on the server can take longer than image thumbs.
     mutableDownloadRequest.timeoutInterval = needsLongerTimeout ? 60.0 : 10.0;
     downloadRequest = [mutableDownloadRequest copy];
     Debug("Request: %@, Timeout: %f", downloadRequest.URL, downloadRequest.timeoutInterval);
-    
-    NSString *target = [[SeafCacheManager sharedManager] thumbCachePathForFile:self.file];
-    
+
+    NSString *target = [[SeafCacheManager sharedManager] thumbCachePathForFile:self.file pixelSize:targetSize];
+
+    UIImage *cachedMem = [[SeafCacheManager sharedManager] getThumbFromCache:target];
+    if (cachedMem) {
+        [self finishDownloadThumbOperation:YES image:cachedMem fallbackEligible:NO];
+        return;
+    }
+
     BOOL hasDiskThumb = [Utils fileExistsAtPath:target];
     if (hasDiskThumb) {
         __weak typeof(self) weakSelf = self;
         [[SeafCacheManager sharedManager] warmThumbCacheAtPath:target completion:^(UIImage *warmed) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
-            if (strongSelf.isCancelled) {
-                [strongSelf finishDownloadThumbOperation:NO];
+            if (strongSelf.isCancelled
+                || connection.authGeneration != authGen
+                || [SeafCacheManager sharedManager].thumbCacheClearGeneration != clearGen) {
+                [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
                 return;
             }
-            [strongSelf finishDownloadThumbOperation:(warmed != nil)];
+            [strongSelf finishDownloadThumbOperation:(warmed != nil) image:warmed fallbackEligible:NO];
         }];
         return;
     }
-    if (self.file.thumb) {
-        [self finishDownloadThumbOperation:YES];
-        return;
-    }
+
+    // Download to a unique temp file so error bodies (4xx/5xx HTML/JSON) never overwrite `target`.
+    NSString *tempDir = SeafStorage.sharedObject.tempDir;
+    [[NSFileManager defaultManager] createDirectoryAtPath:tempDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *tempTarget = [tempDir stringByAppendingPathComponent:[NSString stringWithFormat:@"thumb-%@.tmp", NSUUID.UUID.UUIDString]];
 
     // Claim ownership of the shared target path before starting the download so a
     // later cancelled completion cannot delete a newer op's successful write.
     self.thumbPathGeneration = SeafThumbClaimPathGeneration(target);
 
     __weak typeof(self) weakSelf = self;
-    self.thumbTask = [connection.sessionMgr downloadTaskWithRequest:downloadRequest progress:nil destination:^NSURL *(NSURL *targetPath, NSURLResponse *response) {
-        return [NSURL fileURLWithPath:target];
+    self.thumbTask = [connection.thumbSessionMgr downloadTaskWithRequest:downloadRequest progress:nil destination:^NSURL *(NSURL *targetPath, NSURLResponse *response) {
+        return [NSURL fileURLWithPath:tempTarget];
     } completionHandler:^(NSURLResponse *response, NSURL *filePath, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) {
-            // Op deallocated; only remove a distinct temp file, never the shared target
-            // (a newer op may already own it).
-            if (filePath.path.length && ![filePath.path isEqualToString:target]) {
-                [Utils removeFile:filePath.path];
+        NSString *downloadedPath = filePath.path.length ? filePath.path : tempTarget;
+        void (^cleanupTempFile)(void) = ^{
+            if (downloadedPath.length && ![downloadedPath isEqualToString:target]) {
+                [Utils removeFile:downloadedPath];
             }
+            if (tempTarget.length && ![tempTarget isEqualToString:downloadedPath] && ![tempTarget isEqualToString:target]) {
+                [Utils removeFile:tempTarget];
+            }
+        };
+
+        if (!strongSelf) {
+            cleanupTempFile();
             return;
         }
         NSHTTPURLResponse *httpResp = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
         NSInteger generation = strongSelf.thumbPathGeneration;
         BOOL ownsTarget = SeafThumbOwnsPathGeneration(target, generation);
+        BOOL staleSessionOrCache = (connection.authGeneration != authGen)
+            || ([SeafCacheManager sharedManager].thumbCacheClearGeneration != clearGen);
 
-        // AF download may still write an HTML/JSON error body into the destination on 4xx/5xx.
-        // Only the current path owner may delete `target`; always clean a distinct temp path.
-        void (^cleanupBadThumbFile)(void) = ^{
-            if (ownsTarget && target.length) {
-                [Utils removeFile:target];
-            }
-            if (filePath.path.length && ![filePath.path isEqualToString:target]) {
-                [Utils removeFile:filePath.path];
-            }
-        };
-
-        if (strongSelf.isCancelled) {
-            cleanupBadThumbFile();
+        if (strongSelf.isCancelled || staleSessionOrCache) {
+            cleanupTempFile();
             SeafThumbReleasePathGenerationIfOwned(target, generation);
-            [strongSelf finishDownloadThumbOperation:NO];
+            [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
             return;
         }
         if (error) {
-            cleanupBadThumbFile();
+            cleanupTempFile();
             if (error.code == NSURLErrorCancelled) {
                 Debug(@"Task was cancelled %@", self.file.name);
                 SeafThumbReleasePathGenerationIfOwned(target, generation);
-                [strongSelf finishDownloadThumbOperation:NO];
+                [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
             } else {
-                // Retries are handled at enqueue time by SeafCacheManager+Thumb
-                // (backoff / cap / permanent-fail negative cache), not inside this op.
-                // See SeafThumbClassifyFailure for the policy behind each kind.
+                BOOL fallbackEligible = NO;
                 switch (SeafThumbClassifyFailure(httpResp, error)) {
+                    case SeafThumbFailureAuth401:
+                        [[SeafCacheManager sharedManager] markThumbDownloadUnauthorizedForConnection:connection authGeneration:authGen];
+                        break;
+                    case SeafThumbFailureForbidden403:
+                        [[SeafCacheManager sharedManager] markThumbDownloadForbiddenForFile:strongSelf.file pixelSize:targetSize];
+                        break;
                     case SeafThumbFailurePermanent:
-                        [[SeafCacheManager sharedManager] markThumbDownloadPermanentlyFailedForFile:strongSelf.file];
+                        [[SeafCacheManager sharedManager] markThumbDownloadPermanentlyFailedForFile:strongSelf.file pixelSize:targetSize];
                         break;
                     case SeafThumbFailureCounted:
-                        [[SeafCacheManager sharedManager] markThumbDownloadTransientlyFailedForFile:strongSelf.file];
+                        [[SeafCacheManager sharedManager] markThumbDownloadTransientlyFailedForFile:strongSelf.file pixelSize:targetSize];
+                        fallbackEligible = (targetSize > SEAF_THUMB_PIXEL_SIZE);
                         break;
-                    case SeafThumbFailureBusy:
-                        [[SeafCacheManager sharedManager] markThumbDownloadBusyForFile:strongSelf.file];
+                    case SeafThumbFailureBusy: {
+                        NSTimeInterval retryAfter = SeafThumbRetryAfterFromResponse(httpResp);
+                        NSInteger busyCount = [[SeafCacheManager sharedManager] markThumbDownloadBusyForFile:strongSelf.file pixelSize:targetSize retryAfter:retryAfter];
+                        fallbackEligible = (targetSize > SEAF_THUMB_PIXEL_SIZE && busyCount >= kSeafThumbMaxBusyRetriesForFallback);
                         break;
+                    }
                     case SeafThumbFailureNone:
                         break;
                 }
-                Debug(@"Thumbnail download failed for %@: %@", self.file.name, error);
+                Debug(@"Thumbnail download failed for %@ (%dpx): %@", self.file.name, targetSize, error);
                 SeafThumbReleasePathGenerationIfOwned(target, generation);
-                [strongSelf finishDownloadThumbOperation:NO];
+                [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:fallbackEligible];
             }
         }
         else {
             if (!ownsTarget) {
-                // A newer download owns this path; drop our temp artifact if any.
-                if (filePath.path.length && ![filePath.path isEqualToString:target]) {
-                    [Utils removeFile:filePath.path];
-                }
-                [strongSelf finishDownloadThumbOperation:NO];
+                cleanupTempFile();
+                [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
                 return;
             }
-            if (![filePath.path isEqualToString:target]) {
-                [Utils removeFile:target];
-                [[NSFileManager defaultManager] moveItemAtPath:filePath.path toPath:target error:nil];
-            }
-            if (![UIImage imageWithContentsOfFile:target]) {
-                // 2xx but the body isn't a decodable image (HTML error page, empty body,
-                // etc.). Record as transient so SeafCacheManager+Thumb can backoff-retry
-                // on the next enqueue instead of hammering the server on every refresh.
-                [[SeafCacheManager sharedManager] markThumbDownloadTransientlyFailedForFile:strongSelf.file];
-                cleanupBadThumbFile();
+            if (![UIImage imageWithContentsOfFile:downloadedPath]) {
+                // 2xx but body isn't a decodable image (HTML error page, empty body, etc.).
+                [[SeafCacheManager sharedManager] markThumbDownloadTransientlyFailedForFile:strongSelf.file pixelSize:targetSize];
+                cleanupTempFile();
                 SeafThumbReleasePathGenerationIfOwned(target, generation);
-                [strongSelf finishDownloadThumbOperation:NO];
+                [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:(targetSize > SEAF_THUMB_PIXEL_SIZE)];
                 return;
             }
 
-            // Decode + warm memory cache off the main thread so UI refresh
-            // (thumbnailDownload:) can set a ready-to-composite bitmap.
+            if (connection.authGeneration != authGen
+                || [SeafCacheManager sharedManager].thumbCacheClearGeneration != clearGen) {
+                cleanupTempFile();
+                SeafThumbReleasePathGenerationIfOwned(target, generation);
+                [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
+                return;
+            }
+
+            NSError *moveError = nil;
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if ([fm fileExistsAtPath:target]) {
+                NSURL *resultingURL = nil;
+                BOOL replaced = [fm replaceItemAtURL:[NSURL fileURLWithPath:target]
+                                       withItemAtURL:[NSURL fileURLWithPath:downloadedPath]
+                                      backupItemName:nil
+                                             options:0
+                                    resultingItemURL:&resultingURL
+                                               error:&moveError];
+                if (!replaced) {
+                    [Utils removeFile:target];
+                    moveError = nil;
+                    [fm moveItemAtPath:downloadedPath toPath:target error:&moveError];
+                }
+            } else {
+                [fm moveItemAtPath:downloadedPath toPath:target error:&moveError];
+            }
+            if (moveError) {
+                cleanupTempFile();
+                SeafThumbReleasePathGenerationIfOwned(target, generation);
+                [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
+                return;
+            }
+            [[SeafCacheManager sharedManager] clearThumbDownloadFailedForFile:strongSelf.file pixelSize:targetSize];
+
+            // Decode + warm memory cache off the main thread so UI refresh receives a ready bitmap.
             [[SeafCacheManager sharedManager] warmThumbCacheAtPath:target completion:^(UIImage *warmed) {
-                if (strongSelf.isCancelled) {
-                    // Successful bytes already belong to a usable thumb; do not delete
-                    // the shared path just because this op was cancelled after write.
+                if (strongSelf.isCancelled
+                    || connection.authGeneration != authGen
+                    || [SeafCacheManager sharedManager].thumbCacheClearGeneration != clearGen) {
                     SeafThumbReleasePathGenerationIfOwned(target, generation);
-                    [strongSelf finishDownloadThumbOperation:NO];
+                    [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
                     return;
                 }
                 SeafThumbReleasePathGenerationIfOwned(target, generation);
-                [strongSelf finishDownloadThumbOperation:(warmed != nil)];
+                [strongSelf finishDownloadThumbOperation:(warmed != nil) image:warmed fallbackEligible:NO];
             }];
         }
     }];
-    
+
     [self.thumbTask resume];
     [self addTaskToList:self.thumbTask];
 }
 
 - (void)finishDownloadThumbOperation:(BOOL)success
 {
+    [self finishDownloadThumbOperation:success image:nil fallbackEligible:NO];
+}
+
+- (void)finishDownloadThumbOperation:(BOOL)success
+                               image:(nullable UIImage *)image
+                    fallbackEligible:(BOOL)fallbackEligible
+{
+    void (^completion)(BOOL, UIImage * _Nullable, int, BOOL) = nil;
+    BOOL skipLegacy = NO;
+    int pixelSize = self.pixelSize;
     @synchronized (self) {
         if (_thumbResultReported || _operationCompleted) {
             return;
         }
         _thumbResultReported = YES;
+        completion = [self.operationCompletionBlock copy];
+        skipLegacy = self.skipsLegacyFileCallback;
     }
-    [self.file finishDownloadThumb:success forTask:self.thumb];
+    if (completion) {
+        completion(success, image, pixelSize, fallbackEligible);
+    }
+    if (!skipLegacy) {
+        [self.file finishDownloadThumb:success forTask:self.thumb];
+    }
     [self completeOperation];
 }
 

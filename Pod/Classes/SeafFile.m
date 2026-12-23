@@ -319,6 +319,11 @@
 
 #pragma mark - Icon & Thumbnail
 
+- (UIImage *)fileTypeIcon
+{
+    return [super icon];
+}
+
 - (UIImage *)icon
 {
     if (_icon) return _icon;

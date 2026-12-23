@@ -15,6 +15,9 @@
 #import "SeafSdocProfileSheetViewController.h"
 #import "SeafDirViewController.h"
 #import "SeafFile.h"
+#import "SeafCacheManager.h"
+#import "SeafCacheManager+Thumb.h"
+#import "SeafRealmManager.h"
 #import "SeafRepos.h"
 #import "SeafCell.h"
 #import "SeafActionSheet.h"
@@ -132,6 +135,8 @@ static BOOL SeafEntriesMatchForPreview(id entry, id previewItem)
 @property (strong, nonatomic) UICollectionView *collectionView;
 @property (nonatomic, assign) BOOL gridModeEnabled;
 @property (nonatomic, assign) BOOL collectionNeedsReload;
+@property (nonatomic, assign) BOOL tableNeedsReload;
+@property (nonatomic, assign) NSUInteger viewModeTransitionGeneration;
 @property (nonatomic, assign) CGFloat lastGridLayoutWidth;
 @property (strong, nonatomic) UIRefreshControl *gridRefreshControl;
 @property (nonatomic, weak) SeafDetailViewController *observedPreviewController;
@@ -468,17 +473,39 @@ static BOOL SeafEntriesMatchForPreview(id entry, id previewItem)
     });
 }
 
+- (void)cancelVisibleThumbSubscriptionsForTable:(BOOL)forTable {
+    if (forTable) {
+        for (UITableViewCell *visible in self.tableView.visibleCells) {
+            if ([visible isKindOfClass:[SeafCell class]]) {
+                [(SeafCell *)visible resetCellFile];
+            }
+        }
+    } else {
+        for (UICollectionViewCell *visible in self.collectionView.visibleCells) {
+            if ([visible isKindOfClass:[SeafGridCell class]]) {
+                [(SeafGridCell *)visible resetCellFile];
+            }
+        }
+    }
+}
+
 - (void)applyViewMode {
     BOOL grid = [self isGridModeActive];
     self.tableView.hidden = grid;
     self.collectionView.hidden = !grid;
     self.tableView.accessibilityElementsHidden = grid;
     self.collectionView.accessibilityElementsHidden = !grid;
+    [self cancelVisibleThumbSubscriptionsForTable:grid];
     if (grid) {
         [self updateCollectionViewLayout];
         if (self.collectionNeedsReload) {
             [self.collectionView reloadData];
             self.collectionNeedsReload = NO;
+        }
+    } else {
+        if (self.tableNeedsReload) {
+            [self.tableView reloadData];
+            self.tableNeedsReload = NO;
         }
     }
     [self updateViewModeBarButtonImage];
@@ -577,6 +604,13 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
     }
     self.gridModeEnabled = !self.gridModeEnabled;
     SeafFileBrowseSetGridModeEnabled(self.gridModeEnabled);
+    self.viewModeTransitionGeneration += 1;
+    NSUInteger transitionGen = self.viewModeTransitionGeneration;
+    if (self.gridModeEnabled) {
+        self.collectionNeedsReload = YES;
+    } else {
+        self.tableNeedsReload = YES;
+    }
     [self.selectionFeedback selectionChanged];
     [self.selectionFeedback prepare];
     [UIView transitionWithView:self.view
@@ -586,10 +620,16 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
         [self applyViewMode];
         [self showCurrentListFromTopInGlassSidebar];
     } completion:^(BOOL finished) {
-        if ([self isGridModeActive]) {
+        if (self.viewModeTransitionGeneration != transitionGen) {
+            return;
+        }
+        // Only consume a dirty flag left behind if the transition ran before layout settled.
+        if ([self isGridModeActive] && self.collectionNeedsReload) {
             [self.collectionView reloadData];
-        } else {
+            self.collectionNeedsReload = NO;
+        } else if (![self isGridModeActive] && self.tableNeedsReload) {
             [self.tableView reloadData];
+            self.tableNeedsReload = NO;
         }
     }];
 }
@@ -692,6 +732,8 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
 }
 
 - (void)dealloc {
+    [self cancelVisibleThumbSubscriptionsForTable:YES];
+    [self cancelVisibleThumbSubscriptionsForTable:NO];
     [_observedPreviewController removeObserver:self forKeyPath:NSStringFromSelector(@selector(preViewItem))
                                         context:SeafPreviewSelectionContext];
 }
@@ -979,7 +1021,7 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
         [file loadCache];
         file.delegate = self;
         file.udelegate = self;
-        [cell configureWithFile:file];
+        [cell configureWithFile:file allowsThumbFetch:([self isGridModeActive] && !collectionView.hidden)];
     } else if ([entry isKindOfClass:[SeafDir class]]) {
         [cell configureWithDir:(SeafDir *)entry];
     } else if ([entry isKindOfClass:[SeafUploadFile class]]) {
@@ -1569,6 +1611,8 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
 
 - (void)setDirectory:(SeafDir *)directory
 {
+    [self cancelVisibleThumbSubscriptionsForTable:YES];
+    [self cancelVisibleThumbSubscriptionsForTable:NO];
     [self resetLinkState];
     _directory = directory;
     _connection = directory.connection;
@@ -1751,16 +1795,24 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
     }
 }
 
+- (void)reloadActiveContentView
+{
+    if ([self isGridModeActive]) {
+        [self.collectionView reloadData];
+        self.collectionNeedsReload = NO;
+        self.tableNeedsReload = YES;
+    } else {
+        [self.tableView reloadData];
+        self.tableNeedsReload = NO;
+        self.collectionNeedsReload = YES;
+    }
+}
+
 - (void)reloadTable
 {
     _allItems = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self.tableView reloadData];
-        if ([self isGridModeActive]) {
-            [self.collectionView reloadData];
-        } else {
-            self.collectionNeedsReload = YES;
-        }
+        [self reloadActiveContentView];
     });
 }
 
@@ -3051,7 +3103,7 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
 {
     [sfile loadCache];
     SeafCell *cell = [self getCellForTableView:tableView];
-    
+    [cell resetCellFile];
     cell.cellSeafFile = sfile;
     cell.cellIndexPath = indexPath;
     cell.moreButtonBlock = ^(NSIndexPath *indexPath) {
@@ -3189,13 +3241,87 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
 {
     cell.textLabel.text = sfile.name;
     cell.detailTextLabel.text = sfile.detailText;
-    // icon also enqueues the thumbnail download when it is missing. Document
-    // thumbs (pdf/sdoc) are cropped from the top, see SeafThumbPreviewStyle.
-    UIImage *icon = sfile.icon;
-    [Utils setThumbImage:icon onImageView:cell.imageView
-                   style:[Utils thumbPreviewStyleForFileName:sfile.name hasThumb:(sfile.thumb != nil)]];
     cell.badgeLabel.text = nil;
     [self updateCellDownloadStatus:cell file:sfile waiting:false];
+
+    // Hidden list table must never trigger thumbnail requests while grid mode is active.
+    if ([self isGridModeActive] || self.tableView.hidden) {
+        [Utils setThumbImage:sfile.fileTypeIcon onImageView:cell.imageView style:SeafThumbPreviewStyleIcon];
+        return;
+    }
+    if (cell.cellSeafFile != sfile) {
+        [cell resetCellFile];
+        cell.cellSeafFile = sfile;
+    }
+    if (!sfile || sfile.isDeleted || ![Utils isServerThumbFile:sfile.name]) {
+        [Utils setThumbImage:sfile.fileTypeIcon onImageView:cell.imageView style:SeafThumbPreviewStyleIcon];
+        return;
+    }
+    if (sfile.oid.length == 0 && [Utils isMainApp]) {
+        NSString *cacheOid = [[SeafRealmManager shared] getOidForUniKey:sfile.uniqueKey serverMtime:sfile.mtime];
+        if (cacheOid.length > 0) {
+            sfile.oid = cacheOid;
+        }
+    }
+
+    SeafCacheManager *cache = [SeafCacheManager sharedManager];
+    int memSize = 0;
+    UIImage *memImg = [cache memoryThumbForFile:sfile preferredSize:SEAF_THUMB_PIXEL_SIZE resolvedSize:&memSize];
+    if (memImg) {
+        [Utils setThumbImage:memImg onImageView:cell.imageView
+                       style:[Utils thumbPreviewStyleForFileName:sfile.name hasThumb:YES]];
+        return;
+    }
+    [Utils setThumbImage:sfile.fileTypeIcon onImageView:cell.imageView style:SeafThumbPreviewStyleIcon];
+
+    BOOL encrypted = [sfile.connection isEncrypted:sfile.repoId];
+    BOOL decrypted = encrypted && [sfile.connection isDecrypted:sfile.repoId];
+    if (encrypted && !decrypted) {
+        return;
+    }
+
+    NSUInteger loadGen = cell.thumbLoadGeneration;
+    __weak SeafCell *weakCell = cell;
+    __weak typeof(self) weakSelf = self;
+    [cache loadCachedThumbForFile:sfile preferredSize:SEAF_THUMB_PIXEL_SIZE completion:^(UIImage * _Nullable diskImg, int resolvedSize) {
+        SeafCell *strongCell = weakCell;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongCell || !strongSelf || strongCell.thumbLoadGeneration != loadGen || strongCell.cellSeafFile != sfile) {
+            return;
+        }
+        if ([strongSelf isGridModeActive] || strongSelf.tableView.hidden) {
+            return;
+        }
+        if (diskImg) {
+            [Utils setThumbImage:diskImg onImageView:strongCell.imageView
+                           style:[Utils thumbPreviewStyleForFileName:sfile.name hasThumb:YES]];
+            return;
+        }
+        if (encrypted || strongCell.thumbSubscriptionToken) {
+            return;
+        }
+        if ([cache canFetchRemoteThumbForFile:sfile pixelSize:SEAF_THUMB_PIXEL_SIZE]) {
+            id token = [[SeafDataTaskManager sharedObject] subscribeThumbForFile:sfile
+                                                                       pixelSize:SEAF_THUMB_PIXEL_SIZE
+                                                                        priority:200
+                                                                      completion:^(BOOL success, UIImage * _Nullable image, int resolvedPixelSize, BOOL fallbackEligible) {
+                SeafCell *cbCell = weakCell;
+                if (!cbCell || cbCell.thumbLoadGeneration != loadGen || cbCell.cellSeafFile != sfile) {
+                    return;
+                }
+                cbCell.thumbSubscriptionToken = nil;
+                if (success && image) {
+                    [Utils setThumbImage:image onImageView:cbCell.imageView
+                                   style:[Utils thumbPreviewStyleForFileName:sfile.name hasThumb:YES]];
+                }
+            }];
+            if (strongCell.thumbLoadGeneration == loadGen && strongCell.cellSeafFile == sfile) {
+                strongCell.thumbSubscriptionToken = token;
+            } else if (token) {
+                [[SeafDataTaskManager sharedObject] cancelThumbSubscription:token];
+            }
+        }
+    }];
 }
 
 - (SeafBase *)getDentrybyIndexPath:(NSIndexPath *)indexPath tableView:(UITableView *)tableView
@@ -3329,9 +3455,7 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
     @try {
         NSIndexPath *path = nil;
         id cell = [self getEntryCell:entry indexPath:&path];
-        // Prefer thumb cache (warmed after download). Avoid `icon` here: it can
-        // re-enqueue downloads and falls back to a type icon unsuitable for media layout.
-        UIImage *thumb = entry.thumb;
+        SeafCacheManager *cache = [SeafCacheManager sharedManager];
         if ([cell isKindOfClass:[SeafGridCell class]]) {
             SeafGridCell *gridCell = (SeafGridCell *)cell;
             // Match upload-thumb path: directory reload/reuse can leave the same
@@ -3339,9 +3463,19 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
             if (gridCell.cellSeafFile != entry) {
                 return;
             }
+            int preferredSize = [cache preferredGridThumbPixelSizeForFile:entry];
+            int resolvedSize = 0;
+            UIImage *thumb = [cache memoryThumbForFile:entry preferredSize:preferredSize resolvedSize:&resolvedSize];
             if (thumb) {
-                [gridCell setThumbnailImage:thumb style:[Utils thumbPreviewStyleForFileName:entry.name hasThumb:YES]];
-            } else {
+                // Never let a late lower-resolution callback overwrite a sharper image already on screen.
+                if (resolvedSize >= gridCell.displayedThumbPixelSize) {
+                    BOOL animate = (gridCell.displayedThumbPixelSize > 0 && resolvedSize > gridCell.displayedThumbPixelSize);
+                    [gridCell setThumbnailImage:thumb
+                                          style:[Utils thumbPreviewStyleForFileName:entry.name hasThumb:YES]
+                                      pixelSize:resolvedSize
+                                       animated:animate];
+                }
+            } else if (gridCell.displayedThumbPixelSize == 0) {
                 NSIndexPath *ip = path ?: [self indexPathForFileByIdentity:entry];
                 if (ip) {
                     [self reloadIndex:ip];
@@ -3354,6 +3488,8 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
             if (listCell.cellSeafFile != entry) {
                 return;
             }
+            int resolvedSize = 0;
+            UIImage *thumb = [cache memoryThumbForFile:entry preferredSize:SEAF_THUMB_PIXEL_SIZE resolvedSize:&resolvedSize] ?: entry.thumb;
             if (thumb) {
                 [Utils setThumbImage:thumb onImageView:listCell.imageView
                                style:[Utils thumbPreviewStyleForFileName:entry.name hasThumb:YES]];
@@ -3921,12 +4057,7 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
 
 - (void)refreshEncryptedThumb {
     if ([self.connection isEncrypted:self.directory.repoId] && [self.connection isDecrypted:self.directory.repoId]) {
-        [self.tableView reloadData];
-        if ([self isGridModeActive]) {
-            [self.collectionView reloadData];
-        } else {
-            self.collectionNeedsReload = YES;
-        }
+        [self reloadActiveContentView];
     }
 }
 

@@ -20,16 +20,14 @@
 // Local upload previews only (SeafUploadFile), scaled by the screen scale.
 #define THUMB_SIZE 256
 
-// Pixel size of every server-fetched or locally generated file thumbnail, and the
-// suffix of its on-disk cache name (see SeafCacheManager+Thumb). One size serves
-// both list and grid cells: thumbnail-server only serves 256/512/1024 and
-// generates each size separately, which for video/sdoc means another ffmpeg or
-// browser run. 256 is the web list size, so it usually already exists on the
-// server. 512 looked better in the grid (165-220pt cells) but forced a full
-// regeneration of every folder, and 20 concurrent requests overran
-// thumbnail-server's 12-slot queue; revisit once the client paces requests.
-// Must stay one of 256/512/1024. Changing it retires every cached thumb, by design.
+// Default pixel size for list cells, extensions, and non-photo thumbnails, and the
+// suffix of on-disk cache names (see SeafCacheManager+Thumb).
 #define SEAF_THUMB_PIXEL_SIZE 256
+// Higher-resolution thumbnail size requested for common photos (jpg/jpeg/png/heic)
+// in the main app grid view and generated locally for encrypted repos / uploads.
+// thumbnail-server only serves 256/512/1024; 512 covers 165-220pt grid cells cleanly
+// while video/document/heif thumbnails stay at 256 to avoid expensive regeneration.
+#define SEAF_THUMB_GRID_PIXEL_SIZE 512
 
 @class SeafFile;
 @class SeafThumb;
@@ -193,6 +191,9 @@ typedef void (^SeafThumbCompleteBlock)(BOOL ret);
  * Cancels the thumb which has not completed downloading.
  */
 - (void)cancelNotDisplayThumb;
+
+/// Pure MIME/extension icon with no thumbnail cache lookup or download side effect.
+@property (nonatomic, readonly, nullable) UIImage *fileTypeIcon;
 
 /**
  * Uploads the file from a specified URL.
