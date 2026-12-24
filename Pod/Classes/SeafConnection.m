@@ -29,6 +29,8 @@
 #import "SeafConstants.h"
 #import "SeafFilesAccess.h"
 #import "SeafRetryBackoff.h"
+#import "SeafCacheManager.h"
+#import "SeafCacheManager+Thumb.h"
 
 enum {
     FLAG_LOCAL_DECRYPT = 0x1,
@@ -135,6 +137,9 @@ static AFHTTPRequestSerializer <AFURLRequestSerialization> * _requestSerializer;
 @property (readonly) NSString *platformVersion;
 @property (readonly) NSString *tagDataKey;
 
+@property (nonatomic, assign) NSUInteger authGeneration;
+@property (nonatomic, strong) AFHTTPSessionManager *thumbSessionMgr;
+
 @end
 
 @implementation SeafConnection
@@ -175,6 +180,17 @@ static AFHTTPRequestSerializer <AFURLRequestSerialization> * _requestSerializer;
         NSMutableSet *newTypes = [NSMutableSet setWithSet:_sessionMgr.responseSerializer.acceptableContentTypes];        //"text/javascript","application/json","text/json"
         [newTypes addObject:@"text/plain"];
         _sessionMgr.responseSerializer.acceptableContentTypes = newTypes;
+
+        // Isolate thumbnail downloads on a dedicated session so slow document/video
+        // thumbnail generation cannot starve directory, download, or upload connections.
+        NSURLSessionConfiguration *thumbConfiguration = [NSURLSessionConfiguration defaultSessionConfiguration];
+        thumbConfiguration.TLSMinimumSupportedProtocol = kTLSProtocol1;
+        thumbConfiguration.HTTPAdditionalHeaders = @{ @"User-Agent": [NSString stringWithFormat:@"Seafile iOS/%@", _appVer] };
+        thumbConfiguration.HTTPMaximumConnectionsPerHost = 4;
+        _thumbSessionMgr = [[AFHTTPSessionManager alloc] initWithBaseURL:[NSURL URLWithString:self.address] sessionConfiguration:thumbConfiguration];
+        _thumbSessionMgr.responseSerializer = [AFHTTPResponseSerializer serializer];
+
+        _authGeneration = 1;
         
         self.policy = [self policyForHost:[self host]];
         _settings = [[NSMutableDictionary alloc] init];
@@ -1006,16 +1022,11 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
     }
 }
 
-- (void)setPolicy:(AFSecurityPolicy *)policy
+- (void)applyAuthenticationChallengeBlockToManager:(AFHTTPSessionManager *)manager
 {
-    _policy = policy;
-    // Deliberately not assigned to _sessionMgr.securityPolicy: AFHTTPSessionManager throws
-    // when a pinning policy meets a non-https baseURL, and the address can be http while a
-    // certificate is still stored for the host. The challenge block below validates every
-    // server trust through _policy, so the manager never needs the policy itself.
+    if (!manager) return;
     __weak typeof(self) weakSelf = self;
-
-    [_sessionMgr setSessionDidReceiveAuthenticationChallengeBlock:^NSURLSessionAuthChallengeDisposition(NSURLSession *session, NSURLAuthenticationChallenge *challenge, NSURLCredential *__autoreleasing *credential) {
+    [manager setSessionDidReceiveAuthenticationChallengeBlock:^NSURLSessionAuthChallengeDisposition(NSURLSession *session, NSURLAuthenticationChallenge *challenge, NSURLCredential *__autoreleasing *credential) {
         if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
             *credential = [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
             if (SeafStorage.sharedObject.allowInvalidCert) return NSURLSessionAuthChallengeUseCredential;
@@ -1026,13 +1037,24 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
             }
         } else if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodClientCertificate]) {
             if (weakSelf.clientCred != nil) {
-                *credential = self.clientCred;
+                *credential = weakSelf.clientCred;
                 return NSURLSessionAuthChallengeUseCredential;
             } else
                 return NSURLSessionAuthChallengePerformDefaultHandling;
         }
         return NSURLSessionAuthChallengePerformDefaultHandling;
     }];
+}
+
+- (void)setPolicy:(AFSecurityPolicy *)policy
+{
+    _policy = policy;
+    // Deliberately not assigned to _sessionMgr/_thumbSessionMgr.securityPolicy:
+    // AFHTTPSessionManager throws when a pinning policy meets a non-https baseURL,
+    // and the address can be http while a certificate is still stored for the host.
+    // The challenge block below validates every server trust through _policy.
+    [self applyAuthenticationChallengeBlockToManager:_sessionMgr];
+    [self applyAuthenticationChallengeBlockToManager:_thumbSessionMgr];
 }
 
 - (BOOL)localDecrypt
@@ -1065,7 +1087,11 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
 - (void)logout
 {
-    _token = nil;
+    @synchronized(self) {
+        _token = nil;
+        _authGeneration += 1;
+    }
+    [[SeafCacheManager sharedManager] clearThumbAuthBackoffForAccount:self.accountIdentifier];
     [_info removeObjectForKey:@"token"];
     [_info removeObjectForKey:@"password"];
     [_info removeObjectForKey:@"repopassword"];
@@ -1152,13 +1178,19 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
 -(void)setToken:(NSString *)token forUser:(NSString *)username isShib:(BOOL)isshib s2faToken:(NSString*)s2faToken
 {
-    _token = token;
+    @synchronized(self) {
+        _token = token;
+        _authGeneration += 1;
+    }
     [Utils dict:_info setObject:username forKey:@"username"];
     [Utils dict:_info setObject:token forKey:@"token"];
     [Utils dict:_info setObject:_address forKey:@"link"];
     [Utils dict:_info setObject:[NSNumber numberWithBool:isshib] forKey:@"isshibboleth"];
     [Utils dict:_info setObject:s2faToken forKey:@"s2faToken"];
     self.accountIdentifier = nil;
+    if (token.length > 0) {
+        [[SeafCacheManager sharedManager] clearThumbAuthBackoffForAccount:self.accountIdentifier];
+    }
     [self adoptStoredSettings];
     [self saveAccountInfo];
     [self.loginDelegate loginSuccess:self];
@@ -1227,17 +1259,26 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
     [self loginWithUsername:username password:password otp:nil rememberDevice:false];
 }
 
-// Requested thumbnail size for both APIs, see SEAF_THUMB_PIXEL_SIZE. Never derive
-// it from the screen scale: thumbnail-server (13.0+) only serves 256/512/1024 and
-// answers any other size with 400, which the client records as a failure.
-static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
+// Supported server thumbnail sizes: thumbnail-server (13.0+) only serves
+// 256/512/1024 and answers any other size with 400. Never derive from screen scale.
+static int SeafNormalizedThumbnailPixelSize(int requested) {
+    if (requested == 256 || requested == 512 || requested == 1024) {
+        return requested;
+    }
+    return SEAF_THUMB_PIXEL_SIZE;
+}
+
+- (NSString *)buildThumbnailRequestPathForFile:(SeafFile *)sFile {
+    return [self buildThumbnailRequestPathForFile:sFile pixelSize:SEAF_THUMB_PIXEL_SIZE];
+}
 
 // The two APIs carry the path differently, so the leading slash is stripped for
 // one and kept for the other on purpose: 14.0+ puts the path in URL segments,
 // where a leading slash would leave an empty segment, while <= 13.0 passes it as
 // the `p` query parameter, which Seahub expects to be repo-absolute. `escapedUrl`
 // leaves `/` unescaped so both forms stay routable.
-- (NSString *)buildThumbnailRequestPathForFile:(SeafFile *)sFile {
+- (NSString *)buildThumbnailRequestPathForFile:(SeafFile *)sFile pixelSize:(int)pixelSize {
+    int size = SeafNormalizedThumbnailPixelSize(pixelSize);
     NSString *filePath = sFile.path;
     if ([filePath hasPrefix:@"/"]) {
         filePath = [filePath substringFromIndex:1];
@@ -1246,11 +1287,11 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
     if (self.isNewThumbnailApiSupported) {
         // 14.0+: /thumbnail/{repo_id}/{size}/{path}
         return [NSString stringWithFormat:@"/thumbnail/%@/%d/%@",
-                sFile.repoId, kSeafThumbnailApiSize, filePath.escapedUrl];
+                sFile.repoId, size, filePath.escapedUrl];
     }
     // <= 13.0: /api2/repos/{repo_id}/thumbnail/?size={size}&p={path}
     return [NSString stringWithFormat:API_URL"/repos/%@/thumbnail/?size=%d&p=%@",
-            sFile.repoId, kSeafThumbnailApiSize, sFile.path.escapedUrl];
+            sFile.repoId, size, sFile.path.escapedUrl];
 }
 
 - (NSURLRequest *)buildRequest:(NSString *)url method:(NSString *)method form:(NSString *)form
@@ -1284,6 +1325,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
             return;
         }
         self->_token = nil;
+        self->_authGeneration += 1;
         [self.info removeObjectForKey:@"token"];
         [self saveAccountInfo];
         if (wiped) {
@@ -2104,6 +2146,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
 - (void)clearAccountCache
 {
     [SeafStorage.sharedObject clearCache];
+    [[SeafCacheManager sharedManager] clearThumbMemoryAndFailureCaches];
     [_cacheProvider clearAllCacheInAccount:self.accountIdentifier];
     [SeafAvatar clearCache];
     [self clearUploadCache];

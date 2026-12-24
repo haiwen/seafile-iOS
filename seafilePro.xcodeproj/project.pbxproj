@@ -96,6 +96,7 @@
 		A7E1C0DE5EAF1EB0057E5701 /* WikiWebViewTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C0DE5EAF1EB0057E5702 /* WikiWebViewTests.m */; };
 		A618251A5F4E493EB2CB8CF0 /* ActivityPreviewTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */; };
 		53EC99E80C4D4ABFAD7CDE54 /* DirectoryPathTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */; };
+		7A1B2C3D4E5F60718293A401 /* GridThumbnailQualityTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 7A1B2C3D4E5F60718293A402 /* GridThumbnailQualityTests.m */; };
 		354F4948B74F4834AC2336B4 /* PhotoBackupTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */; };
 		A618251A5F4E493EB2CB8CF2 /* ActivityPopoverTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A618251A5F4E493EB2CB8CF3 /* ActivityPopoverTests.m */; };
 		F01DE5A0C0FFEE0000000001 /* FolderSortTests.m in Sources */ = {isa = PBXBuildFile; fileRef = F01DE5A0C0FFEE0000000002 /* FolderSortTests.m */; };
@@ -1350,6 +1351,7 @@
 		A7E1C0DE5EAF1EB0057E5702 /* WikiWebViewTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = WikiWebViewTests.m; sourceTree = "<group>"; };
 		A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = ActivityPreviewTests.m; sourceTree = "<group>"; };
 		53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = DirectoryPathTests.m; sourceTree = "<group>"; };
+		7A1B2C3D4E5F60718293A402 /* GridThumbnailQualityTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = GridThumbnailQualityTests.m; sourceTree = "<group>"; };
 		354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = PhotoBackupTests.m; sourceTree = "<group>"; };
 		A618251A5F4E493EB2CB8CF3 /* ActivityPopoverTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = ActivityPopoverTests.m; sourceTree = "<group>"; };
 		F01DE5A0C0FFEE0000000002 /* FolderSortTests.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = FolderSortTests.m; sourceTree = "<group>"; };
@@ -1584,6 +1586,7 @@
 				A7E1C0DE5EAF1EB0057E5702 /* WikiWebViewTests.m */,
 				A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */,
 				53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */,
+				7A1B2C3D4E5F60718293A402 /* GridThumbnailQualityTests.m */,
 				354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */,
 				A618251A5F4E493EB2CB8CF3 /* ActivityPopoverTests.m */,
 				F01DE5A0C0FFEE0000000002 /* FolderSortTests.m */,
@@ -3762,6 +3765,7 @@
 				A7E1C0DE5EAF1EB0057E5701 /* WikiWebViewTests.m in Sources */,
 				A618251A5F4E493EB2CB8CF0 /* ActivityPreviewTests.m in Sources */,
 				53EC99E80C4D4ABFAD7CDE54 /* DirectoryPathTests.m in Sources */,
+				7A1B2C3D4E5F60718293A401 /* GridThumbnailQualityTests.m in Sources */,
 				354F4948B74F4834AC2336B4 /* PhotoBackupTests.m in Sources */,
 				A618251A5F4E493EB2CB8CF2 /* ActivityPopoverTests.m in Sources */,
 				F01DE5A0C0FFEE0000000001 /* FolderSortTests.m in Sources */,

@@ -15,6 +15,13 @@
 + (SeafCacheManager *)sharedManager;
 
 // Thumbnail cache (maintain existing functionality)
+@property (nonatomic, assign, readonly) NSUInteger thumbCacheClearGeneration;
+/// Build/runtime switch for requesting 512px grid thumbnails on common photos (defaults to main app only).
+@property (nonatomic, assign) BOOL gridHighResThumbEnabled;
+/// Allows 512px requests on legacy <=13.0 thumbnail endpoint when gridHighResThumbEnabled is YES.
+@property (nonatomic, assign) BOOL gridHighResThumbForLegacyApiEnabled;
+
+- (void)clearThumbMemoryAndFailureCaches;
 - (void)saveThumbToCache:(UIImage *)image key:(NSString *)key;
 - (UIImage *)getThumbFromCache:(NSString *)key;
 /// Read thumb from disk if needed, force-decode, and store in memory cache.
@@ -30,6 +37,9 @@
 /// `completion` runs on that queue, not the main queue.
 - (void)warmThumbCacheAtPath:(NSString *)path
                   completion:(void (^)(UIImage *_Nullable image))completion;
+
+/// Run bounded disk read/decode work on `thumbWarmQueue`.
+- (void)enqueueThumbDiskBlock:(dispatch_block_t)block;
 
 // File cache
 - (NSString *)getCachedPath:(NSString *)fileId;

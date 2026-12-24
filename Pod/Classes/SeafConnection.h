@@ -111,7 +111,9 @@ extern NSNotificationName const SeafPhotoBackupPreparationChangedNotification;
 @property (weak) id <SeafConnectionDelegate> _Nullable delegate;///< Delegate for connection-related events.
 @property (strong) SeafRepos *_Nullable rootFolder;///< Root folder object representing the top directory in the server.
 @property (readonly) AFHTTPSessionManager * _Nonnull sessionMgr; ///< Session manager for regular HTTP requests.
+@property (readonly) AFHTTPSessionManager * _Nonnull thumbSessionMgr; ///< Isolated session manager for thumbnail downloads.
 @property (readonly) AFHTTPSessionManager * _Nonnull loginMgr;///< Session manager for login requests.
+@property (readonly) NSUInteger authGeneration; ///< Monotonically incremented whenever auth token state changes.
 @property (nonatomic, copy) NSString * _Nullable accountIdentifier;///< Unique identifier for the user's account.
 @property (readonly) NSString * _Nullable username;///< Username of the Seafile account.
 @property (readonly) NSString * _Nullable name;///< Username of the Seafile account.
@@ -580,13 +582,18 @@ Checks the auto synchronization settings and updates the connection’s synchron
 /**
  * Build thumbnail GET request path for use with buildRequest:.
  * The returned path is already percent-escaped, so do not encode it again.
- * Both APIs are asked for SEAF_THUMB_PIXEL_SIZE (256px). thumbnail-server (13.0+)
- * only serves 256/512/1024 and rejects any other size with 400, so the request
- * size must never scale with the screen.
- * 14.0+: /thumbnail/{repo_id}/256/{path}
- * <= 13.0: /api2/repos/{repo_id}/thumbnail/?size=256&p={path}
+ * Uses SEAF_THUMB_PIXEL_SIZE (256px). thumbnail-server (13.0+) only serves
+ * 256/512/1024 and rejects any other size with 400.
+ * 14.0+: /thumbnail/{repo_id}/{size}/{path}
+ * <= 13.0: /api2/repos/{repo_id}/thumbnail/?size={size}&p={path}
  */
 - (NSString *_Nullable)buildThumbnailRequestPathForFile:(SeafFile *_Nullable)sFile;
+
+/**
+ * Build thumbnail GET request path for a specific server-supported pixel size
+ * (256, 512, or 1024; unsupported values fall back to SEAF_THUMB_PIXEL_SIZE).
+ */
+- (NSString *_Nullable)buildThumbnailRequestPathForFile:(SeafFile *_Nullable)sFile pixelSize:(int)pixelSize;
 
 - (void)cleanupOrphanedFileStatuses;
 

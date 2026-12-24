@@ -11,6 +11,10 @@
 #import "SeafUploadFileModel.h"
 #import "SeafTheme.h"
 #import "UIImage+FileType.h"
+#import "SeafCacheManager.h"
+#import "SeafCacheManager+Thumb.h"
+#import "SeafDataTaskManager.h"
+#import "SeafRealmManager.h"
 
 static const CGFloat kThumbnailCornerRadius = 10.0;
 static const CGFloat kTitleTopSpacing = 8.0;
@@ -33,6 +37,9 @@ static const NSInteger kTitleMaxLines = 2;
 @property (nonatomic, strong) UIActivityIndicatorView *downloadingIndicator;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIProgressView *progressView;
+@property (nonatomic, assign, readwrite) int displayedThumbPixelSize;
+@property (nonatomic, assign) NSUInteger thumbLoadGeneration;
+@property (nonatomic, assign) BOOL didFallbackToBaseThumbSize;
 @property (nonatomic, strong) NSLayoutConstraint *thumbnailEdgeTop;
 @property (nonatomic, strong) NSLayoutConstraint *thumbnailEdgeLeading;
 @property (nonatomic, strong) NSLayoutConstraint *thumbnailEdgeTrailing;
@@ -429,10 +436,14 @@ static const NSInteger kTitleMaxLines = 2;
 #pragma mark - Configure
 
 - (void)resetCellFile {
-    if (self.cellSeafFile) {
-        [self.cellSeafFile cancelNotDisplayThumb];
-        self.cellSeafFile = nil;
+    self.thumbLoadGeneration += 1;
+    self.didFallbackToBaseThumbSize = NO;
+    self.displayedThumbPixelSize = 0;
+    if (self.thumbSubscriptionToken) {
+        [[SeafDataTaskManager sharedObject] cancelThumbSubscription:self.thumbSubscriptionToken];
+        self.thumbSubscriptionToken = nil;
     }
+    self.cellSeafFile = nil;
     self.cellUploadFile = nil;
 }
 
@@ -447,26 +458,136 @@ static const NSInteger kTitleMaxLines = 2;
     [self refreshAccessibility];
 }
 
+- (void)subscribeGridThumbForFile:(SeafFile *)file
+                        pixelSize:(int)pixelSize
+                   loadGeneration:(NSUInteger)loadGen
+                   allowsFallback:(BOOL)allowsFallback {
+    NSInteger priority = (self.displayedThumbPixelSize == 0) ? 200 : 100;
+    __weak typeof(self) weakSelf = self;
+    id token = [[SeafDataTaskManager sharedObject] subscribeThumbForFile:file
+                                                               pixelSize:pixelSize
+                                                                priority:priority
+                                                              completion:^(BOOL success, UIImage * _Nullable image, int resolvedPixelSize, BOOL fallbackEligible) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.thumbLoadGeneration != loadGen || strongSelf.cellSeafFile != file) {
+            return;
+        }
+        strongSelf.thumbSubscriptionToken = nil;
+        if (success && image && resolvedPixelSize >= strongSelf.displayedThumbPixelSize) {
+            BOOL animate = (strongSelf.displayedThumbPixelSize > 0 && resolvedPixelSize > strongSelf.displayedThumbPixelSize);
+            SeafThumbPreviewStyle style = [Utils thumbPreviewStyleForFileName:file.name hasThumb:YES];
+            [strongSelf setThumbnailImage:image style:style pixelSize:resolvedPixelSize animated:animate];
+        } else if (!success && fallbackEligible && allowsFallback && pixelSize > SEAF_THUMB_PIXEL_SIZE
+                   && strongSelf.displayedThumbPixelSize == 0 && !strongSelf.didFallbackToBaseThumbSize) {
+            strongSelf.didFallbackToBaseThumbSize = YES;
+            [strongSelf subscribeGridThumbForFile:file pixelSize:SEAF_THUMB_PIXEL_SIZE loadGeneration:loadGen allowsFallback:NO];
+        }
+    }];
+    if (self.thumbLoadGeneration == loadGen && self.cellSeafFile == file) {
+        self.thumbSubscriptionToken = token;
+    } else if (token) {
+        [[SeafDataTaskManager sharedObject] cancelThumbSubscription:token];
+    }
+}
+
 - (void)configureWithFile:(SeafFile *)file {
+    [self configureWithFile:file allowsThumbFetch:YES];
+}
+
+- (void)configureWithFile:(SeafFile *)file allowsThumbFetch:(BOOL)allowsThumbFetch {
     [self resetCellFile];
     self.cellSeafFile = file;
     self.titleLabel.text = file.name;
-    // file.icon also enqueues the thumbnail download when it is missing.
-    UIImage *icon = file.icon;
-    // Full-bleed layout only once a real thumbnail is available; otherwise keep the
-    // centered type icon (avoids stretching placeholders). Photos/videos crop from
-    // the center, pdf/sdoc pages from the top.
-    SeafThumbPreviewStyle style = [Utils thumbPreviewStyleForFileName:file.name hasThumb:(file.thumb != nil)];
-    [Utils setThumbImage:icon onImageView:self.thumbnailView style:style];
-    [self applyThumbnailPreviewStyle:style];
     [self updateDownloadStatusForFile:file waiting:NO];
     self.progressView.hidden = YES;
+
+    if (!file || file.isDeleted || ![Utils isServerThumbFile:file.name] || !allowsThumbFetch) {
+        [self setThumbnailImage:file.fileTypeIcon style:SeafThumbPreviewStyleIcon pixelSize:0 animated:NO];
+        [self refreshAccessibility];
+        return;
+    }
+
+    if (file.oid.length == 0 && [Utils isMainApp]) {
+        NSString *cacheOid = [[SeafRealmManager shared] getOidForUniKey:file.uniqueKey serverMtime:file.mtime];
+        if (cacheOid.length > 0) {
+            file.oid = cacheOid;
+        }
+    }
+
+    SeafCacheManager *cache = [SeafCacheManager sharedManager];
+    BOOL encrypted = [file.connection isEncrypted:file.repoId];
+    BOOL decrypted = encrypted && [file.connection isDecrypted:file.repoId];
+    if (encrypted && !decrypted) {
+        [self setThumbnailImage:file.fileTypeIcon style:SeafThumbPreviewStyleIcon pixelSize:0 animated:NO];
+        [self refreshAccessibility];
+        return;
+    }
+
+    int targetSize = encrypted ? SEAF_THUMB_GRID_PIXEL_SIZE : [cache preferredGridThumbPixelSizeForFile:file];
+    int memSize = 0;
+    UIImage *memImg = [cache memoryThumbForFile:file preferredSize:targetSize resolvedSize:&memSize];
+    if (memImg) {
+        SeafThumbPreviewStyle style = [Utils thumbPreviewStyleForFileName:file.name hasThumb:YES];
+        [self setThumbnailImage:memImg style:style pixelSize:memSize animated:NO];
+    } else {
+        [self setThumbnailImage:file.fileTypeIcon style:SeafThumbPreviewStyleIcon pixelSize:0 animated:NO];
+    }
     [self refreshAccessibility];
+
+    if (memSize >= targetSize) {
+        return;
+    }
+
+    NSUInteger loadGen = self.thumbLoadGeneration;
+    __weak typeof(self) weakSelf = self;
+    [cache loadCachedThumbForFile:file preferredSize:targetSize completion:^(UIImage * _Nullable diskImg, int resolvedSize) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.thumbLoadGeneration != loadGen || strongSelf.cellSeafFile != file) {
+            return;
+        }
+        if (diskImg && resolvedSize > strongSelf.displayedThumbPixelSize) {
+            BOOL animate = (strongSelf.displayedThumbPixelSize > 0 && resolvedSize > strongSelf.displayedThumbPixelSize);
+            SeafThumbPreviewStyle style = [Utils thumbPreviewStyleForFileName:file.name hasThumb:YES];
+            [strongSelf setThumbnailImage:diskImg style:style pixelSize:resolvedSize animated:animate];
+        }
+        if (encrypted || resolvedSize >= targetSize) {
+            return;
+        }
+        if ([cache canFetchRemoteThumbForFile:file pixelSize:targetSize]) {
+            [strongSelf subscribeGridThumbForFile:file
+                                        pixelSize:targetSize
+                                   loadGeneration:loadGen
+                                   allowsFallback:(targetSize > SEAF_THUMB_PIXEL_SIZE)];
+        }
+    }];
 }
 
 - (void)setThumbnailImage:(UIImage *)image style:(SeafThumbPreviewStyle)style {
-    [Utils setThumbImage:image onImageView:self.thumbnailView style:style];
-    [self applyThumbnailPreviewStyle:style];
+    [self setThumbnailImage:image style:style pixelSize:0 animated:NO];
+}
+
+- (void)setThumbnailImage:(UIImage *)image
+                    style:(SeafThumbPreviewStyle)style
+                pixelSize:(int)pixelSize
+                 animated:(BOOL)animated {
+    if (pixelSize > 0) {
+        self.displayedThumbPixelSize = pixelSize;
+    } else if (style == SeafThumbPreviewStyleIcon) {
+        self.displayedThumbPixelSize = 0;
+    }
+    BOOL shouldAnimate = animated && !UIAccessibilityIsReduceMotionEnabled() && self.thumbnailView.window != nil;
+    if (shouldAnimate) {
+        [UIView transitionWithView:self.thumbnailView
+                          duration:0.15
+                           options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionAllowUserInteraction
+                        animations:^{
+            [Utils setThumbImage:image onImageView:self.thumbnailView style:style];
+            [self applyThumbnailPreviewStyle:style];
+        } completion:nil];
+    } else {
+        [Utils setThumbImage:image onImageView:self.thumbnailView style:style];
+        [self applyThumbnailPreviewStyle:style];
+    }
 }
 
 - (void)configureWithUploadFile:(SeafUploadFile *)file completion:(void (^)(UIImage *))completion {

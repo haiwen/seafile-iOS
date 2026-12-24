@@ -21,11 +21,67 @@
 #import "SeafFile.h"
 #import "SeafThumb.h"
 #import "Version.h"
+#import "SeafCacheManager.h"
+#import "SeafCacheManager+Thumb.h"
+
+typedef void (^SeafThumbSubscriberBlock)(BOOL success, UIImage * _Nullable image, int pixelSize, BOOL fallbackEligible);
+
+@interface SeafThumbSubscriptionToken : NSObject
+@property (nonatomic, copy) NSString *tokenId;
+@property (nonatomic, copy) NSString *coalescingKey;
+@property (nonatomic, weak, nullable) SeafThumbOperation *fallbackOp;
+@end
+@implementation SeafThumbSubscriptionToken
+@end
+
+@interface SeafThumbSchedulerEntry : NSObject
+@property (nonatomic, copy) NSString *coalescingKey;
+@property (nonatomic, copy) NSString *originKey;
+@property (nonatomic, copy) NSString *accountIdentifier;
+@property (nonatomic, strong) SeafFile *file;
+@property (nonatomic, assign) int pixelSize;
+@property (nonatomic, assign) NSUInteger authGeneration;
+@property (nonatomic, assign) BOOL isLongTask;
+@property (nonatomic, assign) NSInteger priority;
+@property (nonatomic, assign) NSUInteger sequence;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, SeafThumbSubscriberBlock> *subscribers;
+@property (nonatomic, strong, nullable) SeafThumbOperation *runningOp;
+@end
+@implementation SeafThumbSchedulerEntry
+@end
+
+static NSString *SeafThumbOriginKey(SeafConnection *conn) {
+    NSURL *url = [NSURL URLWithString:conn.address ?: @""];
+    NSString *scheme = url.scheme.lowercaseString ?: @"https";
+    NSString *host = url.host.lowercaseString ?: conn.address.lowercaseString ?: @"";
+    NSInteger port = url.port ? url.port.integerValue : ([scheme isEqualToString:@"http"] ? 80 : 443);
+    return [NSString stringWithFormat:@"%@://%@:%ld", scheme, host, (long)port];
+}
+
+static NSString *SeafThumbCoalescingKey(SeafFile *file, int pixelSize, NSUInteger authGen) {
+    NSString *versionKey = file.oid.length > 0 ? file.oid : [NSString stringWithFormat:@"m%lld", file.mtime];
+    return [NSString stringWithFormat:@"%@|%lu|%@|%@|%@|%d",
+            file.connection.accountIdentifier ?: @"",
+            (unsigned long)authGen,
+            file.repoId ?: @"",
+            file.path ?: @"",
+            versionKey,
+            pixelSize];
+}
 
 @interface SeafDataTaskManager()
 
 @property (nonatomic, strong) NSMutableDictionary<NSString *, SeafAccountTaskQueue *> *accountQueueDict;
 @property (nonatomic, strong) AFNetworkReachabilityManager *reachabilityManager;
+@property (nonatomic, assign, readwrite) BOOL usesOriginThumbnailScheduler;
+@property (nonatomic, assign, readwrite) NSUInteger maxConcurrentThumbsPerOrigin;
+@property (nonatomic, assign, readwrite) NSUInteger maxConcurrentLongThumbsPerOrigin;
+@property (nonatomic, strong) NSOperationQueue *originThumbQueue;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, SeafThumbSchedulerEntry *> *waitingThumbEntries;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, SeafThumbSchedulerEntry *> *activeThumbEntries;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, SeafThumbSchedulerEntry *> *thumbEntriesByToken;
+@property (nonatomic, strong) NSMapTable<SeafThumb *, id> *legacyThumbTokenMap;
+@property (nonatomic, assign) NSUInteger nextThumbSequence;
 
 @end
 
@@ -46,6 +102,15 @@
     if (self = [super init]) {
         _accountQueueDict = [NSMutableDictionary new];
         _finishBlock = nil;
+        _originThumbQueue = [[NSOperationQueue alloc] init];
+        _originThumbQueue.name = @"com.seafile.originThumbQueue";
+        _originThumbQueue.maxConcurrentOperationCount = NSOperationQueueDefaultMaxConcurrentOperationCount;
+        _originThumbQueue.qualityOfService = NSQualityOfServiceUserInitiated;
+        _waitingThumbEntries = [NSMutableDictionary dictionary];
+        _activeThumbEntries = [NSMutableDictionary dictionary];
+        _thumbEntriesByToken = [NSMutableDictionary dictionary];
+        _legacyThumbTokenMap = [NSMapTable weakToStrongObjectsMapTable];
+        _nextThumbSequence = 1;
         
         // initial network monitor
         [self setupNetworkMonitoring];
@@ -138,18 +203,287 @@
 
 #pragma mark - Thumb Tasks
 
+- (void)configureMainAppThumbnailSchedulerWithMaxConcurrentPerOrigin:(NSUInteger)maxConcurrent
+                                                        maxLongTasks:(NSUInteger)maxLongTasks
+{
+    @synchronized (self.thumbEntriesByToken) {
+        self.maxConcurrentThumbsPerOrigin = MAX(1, maxConcurrent);
+        self.maxConcurrentLongThumbsPerOrigin = MIN(self.maxConcurrentThumbsPerOrigin, MAX(1, maxLongTasks));
+        self.usesOriginThumbnailScheduler = YES;
+    }
+    [self drainOriginThumbScheduler];
+}
+
+- (id _Nullable)subscribeThumbForFile:(SeafFile * _Nonnull)file
+                            pixelSize:(int)pixelSize
+                             priority:(NSInteger)priority
+                           completion:(void (^ _Nullable)(BOOL success, UIImage * _Nullable image, int pixelSize, BOOL fallbackEligible))completion
+{
+    int normalizedSize = (pixelSize == 256 || pixelSize == 512 || pixelSize == 1024) ? pixelSize : SEAF_THUMB_PIXEL_SIZE;
+    if (!file || !file.connection) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, nil, normalizedSize, NO);
+            });
+        }
+        return nil;
+    }
+    if (!self.reachabilityManager.isReachable) {
+        Debug(@"[SeafDataTaskManager] Network is not available. Failing thumb subscription for: %@", file.name);
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, nil, normalizedSize, NO);
+            });
+        }
+        return nil;
+    }
+
+    NSUInteger authGen = file.connection.authGeneration;
+    if (!self.usesOriginThumbnailScheduler) {
+        SeafThumbSubscriptionToken *token = [SeafThumbSubscriptionToken new];
+        token.tokenId = NSUUID.UUID.UUIDString;
+        SeafThumbOperation *op = [[SeafThumbOperation alloc] initWithSeafFile:file];
+        op.pixelSize = normalizedSize;
+        op.authGeneration = authGen;
+        op.cacheClearGeneration = [SeafCacheManager sharedManager].thumbCacheClearGeneration;
+        op.skipsLegacyFileCallback = YES;
+        SeafThumbSubscriberBlock subscriberBlock = completion ? (SeafThumbSubscriberBlock)[completion copy] : nil;
+        op.operationCompletionBlock = ^(BOOL success, UIImage * _Nullable image, int resolvedPixelSize, BOOL fallbackEligible) {
+            if (subscriberBlock) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    subscriberBlock(success, image, resolvedPixelSize, fallbackEligible);
+                });
+            }
+        };
+        token.fallbackOp = op;
+        SeafAccountTaskQueue *accountQueue = [self accountQueueForConnection:file.connection];
+        [accountQueue.thumbQueue addOperation:op];
+        return token;
+    }
+
+    NSString *key = SeafThumbCoalescingKey(file, normalizedSize, authGen);
+    SeafThumbSubscriptionToken *token = [SeafThumbSubscriptionToken new];
+    token.tokenId = NSUUID.UUID.UUIDString;
+    token.coalescingKey = key;
+    SeafThumbSubscriberBlock subscriberBlock = completion ? (SeafThumbSubscriberBlock)[completion copy] : ^(BOOL s, UIImage *i, int p, BOOL f) {};
+
+    @synchronized (self.thumbEntriesByToken) {
+        SeafThumbSchedulerEntry *entry = self.activeThumbEntries[key] ?: self.waitingThumbEntries[key];
+        if (!entry) {
+            entry = [SeafThumbSchedulerEntry new];
+            entry.coalescingKey = key;
+            entry.originKey = SeafThumbOriginKey(file.connection);
+            entry.accountIdentifier = file.connection.accountIdentifier ?: @"";
+            entry.file = file;
+            entry.pixelSize = normalizedSize;
+            entry.authGeneration = authGen;
+            entry.isLongTask = [Utils isServerThumbDocumentFile:file.name] || [Utils isServerThumbVideoFile:file.name];
+            entry.priority = priority;
+            entry.sequence = self.nextThumbSequence++;
+            entry.subscribers = [NSMutableDictionary dictionary];
+            self.waitingThumbEntries[key] = entry;
+        } else if (self.waitingThumbEntries[key] == entry) {
+            entry.priority = MAX(entry.priority, priority);
+        }
+        entry.subscribers[token.tokenId] = subscriberBlock;
+        self.thumbEntriesByToken[token.tokenId] = entry;
+    }
+
+    [self drainOriginThumbScheduler];
+    return token;
+}
+
+- (void)cancelThumbSubscription:(id _Nullable)tokenObj
+{
+    if (![tokenObj isKindOfClass:[SeafThumbSubscriptionToken class]]) {
+        return;
+    }
+    SeafThumbSubscriptionToken *token = (SeafThumbSubscriptionToken *)tokenObj;
+    if (token.fallbackOp) {
+        [token.fallbackOp cancel];
+        token.fallbackOp = nil;
+        return;
+    }
+    @synchronized (self.thumbEntriesByToken) {
+        SeafThumbSchedulerEntry *entry = self.thumbEntriesByToken[token.tokenId];
+        if (!entry) return;
+        [self.thumbEntriesByToken removeObjectForKey:token.tokenId];
+        [entry.subscribers removeObjectForKey:token.tokenId];
+        // Drop waiting entries immediately when no subscriber remains. In-flight
+        // entries finish warming cache without invoking removed UI callbacks.
+        if (entry.subscribers.count == 0 && self.waitingThumbEntries[entry.coalescingKey] == entry) {
+            [self.waitingThumbEntries removeObjectForKey:entry.coalescingKey];
+        }
+    }
+}
+
+- (void)cancelOriginThumbTasksForAccount:(NSString *)accountIdentifier
+{
+    if (accountIdentifier.length == 0) return;
+    NSMutableArray<SeafThumbOperation *> *opsToCancel = [NSMutableArray array];
+    @synchronized (self.thumbEntriesByToken) {
+        for (NSString *key in [self.waitingThumbEntries.allKeys copy]) {
+            SeafThumbSchedulerEntry *entry = self.waitingThumbEntries[key];
+            if ([entry.accountIdentifier isEqualToString:accountIdentifier]) {
+                for (NSString *tid in entry.subscribers.allKeys) {
+                    [self.thumbEntriesByToken removeObjectForKey:tid];
+                }
+                [entry.subscribers removeAllObjects];
+                [self.waitingThumbEntries removeObjectForKey:key];
+            }
+        }
+        for (NSString *key in [self.activeThumbEntries.allKeys copy]) {
+            SeafThumbSchedulerEntry *entry = self.activeThumbEntries[key];
+            if ([entry.accountIdentifier isEqualToString:accountIdentifier]) {
+                for (NSString *tid in entry.subscribers.allKeys) {
+                    [self.thumbEntriesByToken removeObjectForKey:tid];
+                }
+                [entry.subscribers removeAllObjects];
+                if (entry.runningOp) {
+                    [opsToCancel addObject:entry.runningOp];
+                    entry.runningOp = nil;
+                }
+                [self.activeThumbEntries removeObjectForKey:key];
+            }
+        }
+    }
+    for (SeafThumbOperation *op in opsToCancel) {
+        [op cancel];
+    }
+}
+
+- (void)drainOriginThumbScheduler
+{
+    NSMutableArray<SeafThumbOperation *> *opsToStart = [NSMutableArray array];
+    NSMutableArray<dispatch_block_t> *staleNotifications = [NSMutableArray array];
+
+    @synchronized (self.thumbEntriesByToken) {
+        if (!self.usesOriginThumbnailScheduler || self.waitingThumbEntries.count == 0) {
+            return;
+        }
+        for (NSString *key in [self.waitingThumbEntries.allKeys copy]) {
+            SeafThumbSchedulerEntry *entry = self.waitingThumbEntries[key];
+            if (!entry.file.connection || entry.file.connection.authGeneration != entry.authGeneration) {
+                NSArray<SeafThumbSubscriberBlock> *callbacks = [entry.subscribers.allValues copy];
+                int pixelSize = entry.pixelSize;
+                for (NSString *tid in entry.subscribers.allKeys) {
+                    [self.thumbEntriesByToken removeObjectForKey:tid];
+                }
+                [entry.subscribers removeAllObjects];
+                [self.waitingThumbEntries removeObjectForKey:key];
+                if (callbacks.count > 0) {
+                    [staleNotifications addObject:^{
+                        for (SeafThumbSubscriberBlock cb in callbacks) {
+                            cb(NO, nil, pixelSize, NO);
+                        }
+                    }];
+                }
+            }
+        }
+        if (self.waitingThumbEntries.count > 0) {
+        NSUInteger maxTotal = MAX(1, self.maxConcurrentThumbsPerOrigin);
+        NSUInteger maxLong = MAX(1, self.maxConcurrentLongThumbsPerOrigin);
+
+        while (YES) {
+            NSMutableDictionary<NSString *, NSNumber *> *totalByOrigin = [NSMutableDictionary dictionary];
+            NSMutableDictionary<NSString *, NSNumber *> *longByOrigin = [NSMutableDictionary dictionary];
+            for (SeafThumbSchedulerEntry *active in self.activeThumbEntries.allValues) {
+                totalByOrigin[active.originKey] = @(totalByOrigin[active.originKey].unsignedIntegerValue + 1);
+                if (active.isLongTask) {
+                    longByOrigin[active.originKey] = @(longByOrigin[active.originKey].unsignedIntegerValue + 1);
+                }
+            }
+
+            SeafThumbSchedulerEntry *best = nil;
+            for (SeafThumbSchedulerEntry *candidate in self.waitingThumbEntries.allValues) {
+                NSUInteger originTotal = totalByOrigin[candidate.originKey].unsignedIntegerValue;
+                NSUInteger originLong = longByOrigin[candidate.originKey].unsignedIntegerValue;
+                if (originTotal >= maxTotal) continue;
+                // Skip waiting long tasks when the long slot is full so photos never block behind PDFs/videos.
+                if (candidate.isLongTask && originLong >= maxLong) continue;
+                if (!best
+                    || candidate.priority > best.priority
+                    || (candidate.priority == best.priority && candidate.sequence < best.sequence)) {
+                    best = candidate;
+                }
+            }
+            if (!best) break;
+
+            [self.waitingThumbEntries removeObjectForKey:best.coalescingKey];
+            self.activeThumbEntries[best.coalescingKey] = best;
+
+            SeafThumbOperation *op = [[SeafThumbOperation alloc] initWithSeafFile:best.file];
+            op.pixelSize = best.pixelSize;
+            op.authGeneration = best.authGeneration;
+            op.cacheClearGeneration = [SeafCacheManager sharedManager].thumbCacheClearGeneration;
+            op.skipsLegacyFileCallback = YES;
+            best.runningOp = op;
+
+            __weak typeof(self) weakSelf = self;
+            NSString *entryKey = best.coalescingKey;
+            op.operationCompletionBlock = ^(BOOL success, UIImage * _Nullable image, int resolvedPixelSize, BOOL fallbackEligible) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                NSArray<SeafThumbSubscriberBlock> *callbacks = nil;
+                @synchronized (strongSelf.thumbEntriesByToken) {
+                    SeafThumbSchedulerEntry *finished = strongSelf.activeThumbEntries[entryKey];
+                    if (finished) {
+                        callbacks = [finished.subscribers.allValues copy];
+                        for (NSString *tid in finished.subscribers.allKeys) {
+                            [strongSelf.thumbEntriesByToken removeObjectForKey:tid];
+                        }
+                        [finished.subscribers removeAllObjects];
+                        finished.runningOp = nil;
+                        [strongSelf.activeThumbEntries removeObjectForKey:entryKey];
+                    }
+                }
+                [strongSelf drainOriginThumbScheduler];
+                if (callbacks.count > 0) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        for (SeafThumbSubscriberBlock cb in callbacks) {
+                            cb(success, image, resolvedPixelSize, fallbackEligible);
+                        }
+                    });
+                }
+            };
+            [opsToStart addObject:op];
+        }
+        }
+    }
+
+    if (staleNotifications.count > 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (dispatch_block_t notify in staleNotifications) {
+                notify();
+            }
+        });
+    }
+    for (SeafThumbOperation *op in opsToStart) {
+        [self.originThumbQueue addOperation:op];
+    }
+}
+
 - (void)addThumbTask:(SeafThumb * _Nonnull)thumb {
     // Check network availability before adding the task
     if (!self.reachabilityManager.isReachable) {
         Debug(@"[SeafDataTaskManager] Network is not available. Failing thumb task for: %@", thumb.file.name);
         if (thumb.file) {
-            // Notify SeafFile that its thumbnail download has failed.
-            // This will update the file's state and inform its delegate.
-            // Report as this task so the file releases the slot it just took and
-            // can re-enqueue once the network is back.
             [thumb.file finishDownloadThumb:NO forTask:thumb];
         } else {
             Debug(@"[SeafDataTaskManager] Thumb task has no associated file. Cannot mark as failed.");
+        }
+        return;
+    }
+
+    if (self.usesOriginThumbnailScheduler) {
+        int pixelSize = thumb.pixelSize > 0 ? thumb.pixelSize : SEAF_THUMB_PIXEL_SIZE;
+        id token = [self subscribeThumbForFile:thumb.file pixelSize:pixelSize priority:50 completion:^(BOOL success, UIImage * _Nullable image, int resolvedPixelSize, BOOL fallbackEligible) {
+            [thumb.file finishDownloadThumb:success forTask:thumb];
+        }];
+        if (token) {
+            @synchronized (self.legacyThumbTokenMap) {
+                [self.legacyThumbTokenMap setObject:token forKey:thumb];
+            }
         }
         return;
     }
@@ -223,6 +557,17 @@
 }
 
 - (void)removeThumbTaskFromAccountQueue:(SeafThumb * _Nonnull)thumb {
+    id token = nil;
+    @synchronized (self.legacyThumbTokenMap) {
+        token = [self.legacyThumbTokenMap objectForKey:thumb];
+        if (token) {
+            [self.legacyThumbTokenMap removeObjectForKey:thumb];
+        }
+    }
+    if (token) {
+        [self cancelThumbSubscription:token];
+        return;
+    }
     SeafAccountTaskQueue *accountQueue = [self accountQueueForConnection:thumb.file.connection];
     [accountQueue removeThumbTask:thumb];
 }
@@ -246,6 +591,7 @@
 }
 
 - (void)removeAccountQueue:(SeafConnection *_Nullable)conn {
+    [self cancelOriginThumbTasksForAccount:conn.accountIdentifier];
     @synchronized(self.accountQueueDict) {
         SeafAccountTaskQueue *accountQueue = [self.accountQueueDict objectForKey:conn.accountIdentifier];
         if (accountQueue) {
@@ -537,6 +883,7 @@
 #pragma mark - Network status handling
 
 - (void)handleNetworkUnavailable {
+    [self.originThumbQueue setSuspended:YES];
     @synchronized (self.accountQueueDict) {
         for (SeafAccountTaskQueue *queue in self.accountQueueDict.allValues) {
             [queue pauseAllTasks];
@@ -545,11 +892,13 @@
 }
 
 - (void)handleNetworkAvailable {
+    [self.originThumbQueue setSuspended:NO];
     @synchronized (self.accountQueueDict) {
         for (SeafAccountTaskQueue *queue in self.accountQueueDict.allValues) {
             [queue resumeAllTasks];
         }
     }
+    [self drainOriginThumbScheduler];
 }
 
 - (void)addUploadTasksInBatch:(NSArray<SeafUploadFile *> *)tasks forConnection:(SeafConnection *)conn {

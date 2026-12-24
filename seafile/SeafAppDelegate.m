@@ -368,6 +368,9 @@
     
     _global = [SeafGlobal sharedObject];
     [_global migrate];
+    // Pace main-app thumbnails across all accounts per origin so 512px grid photos
+    // and slow PDF/video previews never overrun thumbnail-server or block navigation.
+    [[SeafDataTaskManager sharedObject] configureMainAppThumbnailSchedulerWithMaxConcurrentPerOrigin:3 maxLongTasks:1];
     [self initTabController];
     [SeafTabBarStyler applyStandardAppearanceToTabBar:_tabbarController.tabBar];
     [SeafGlobal.sharedObject loadAccounts];
