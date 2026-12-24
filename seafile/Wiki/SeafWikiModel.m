@@ -32,6 +32,9 @@ NSString * const SeafWikiTypeGroup  = @"group";
         _color        = [self stringValue:json[@"color"]];
         _permission   = [self stringValue:json[@"permission"]];
         _publicUrl    = [self stringValue:json[@"public_url"]];
+        _publicUrlPrefix = [self.class normalizedPublicUrlPrefix:[self stringValue:json[@"public_url_prefix"]]]
+            ?: [self.class normalizedPublicUrlPrefix:[self stringValue:json[@"service_url"]]]
+            ?: [self.class extractPublicUrlPrefixFromURL:_publicUrl];
         _publicUrlSuffix = [self stringValue:json[@"public_url_suffix"]];
         // Seahub uses the saved suffix for both the badge and the dialog.
         // Older servers may only return is_published and a full URL.
@@ -91,14 +94,39 @@ NSString * const SeafWikiTypeGroup  = @"group";
     return trimmed;
 }
 
++ (nullable NSString *)extractPublicUrlPrefixFromURL:(nullable NSString *)url
+{
+    static NSString * const kWikiPublishMarker = @"/wiki/publish/";
+    if (url.length == 0) return nil;
+    NSString *trimmed = [url stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange range = [trimmed rangeOfString:kWikiPublishMarker];
+    if (range.location == NSNotFound) return nil;
+    return [trimmed substringToIndex:NSMaxRange(range)];
+}
+
++ (nullable NSString *)normalizedPublicUrlPrefix:(nullable NSString *)prefixOrBaseURL
+{
+    static NSString * const kWikiPublishMarker = @"/wiki/publish/";
+    if (prefixOrBaseURL.length == 0) return nil;
+    NSString *trimmed = [prefixOrBaseURL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return nil;
+    NSString *extracted = [self extractPublicUrlPrefixFromURL:trimmed];
+    if (extracted.length > 0) return extracted;
+    NSString *normalized = [self normalizedServerAddress:trimmed];
+    if (normalized.length == 0) return nil;
+    return [normalized stringByAppendingString:kWikiPublishMarker];
+}
+
 - (NSString *)publicUrlPrefixWithServerAddress:(nullable NSString *)address
 {
     static NSString * const kWikiPublishMarker = @"/wiki/publish/";
-    if (self.publicUrl.length > 0) {
-        NSRange range = [self.publicUrl rangeOfString:kWikiPublishMarker];
-        if (range.location != NSNotFound) {
-            return [self.publicUrl substringToIndex:NSMaxRange(range)];
-        }
+    NSString *fromPublicUrl = [self.class extractPublicUrlPrefixFromURL:self.publicUrl];
+    if (fromPublicUrl.length > 0) {
+        return fromPublicUrl;
+    }
+    NSString *fromStoredPrefix = [self.class normalizedPublicUrlPrefix:self.publicUrlPrefix];
+    if (fromStoredPrefix.length > 0) {
+        return fromStoredPrefix;
     }
     NSString *normalized = [self.class normalizedServerAddress:address];
     if (normalized.length > 0) {
@@ -150,7 +178,11 @@ NSString * const SeafWikiTypeGroup  = @"group";
                   enableServerRender:(BOOL)enableServerRender
                        serverAddress:(nullable NSString *)address
 {
-    // Derive prefix before mutating publicUrl so a custom SERVICE_URL host is preserved.
+    // Preserve any known public URL prefix (e.g. a custom SERVICE_URL host) across updates and unpublish.
+    NSString *existingPrefix = [self.class extractPublicUrlPrefixFromURL:self.publicUrl];
+    if (existingPrefix.length > 0) {
+        self.publicUrlPrefix = existingPrefix;
+    }
     NSString *prefix = [self publicUrlPrefixWithServerAddress:address];
     NSString *trimmed = [suffix stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length > 0) {

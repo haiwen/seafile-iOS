@@ -34,6 +34,7 @@ extern NSString * const SeafWikiTypeGroup;
 @property (nonatomic, copy, nullable) NSString *color;      // seahub hex color, e.g. "#ff9800"
 @property (nonatomic, copy, nullable) NSString *permission;
 @property (nonatomic, copy, nullable) NSString *publicUrl;
+@property (nonatomic, copy, nullable) NSString *publicUrlPrefix;
 @property (nonatomic, copy, nullable) NSString *publicUrlSuffix;
 @property (nonatomic, assign) BOOL enableServerRender;
 @property (nonatomic, assign) BOOL supportsServerRender;
@@ -58,6 +59,12 @@ extern NSString * const SeafWikiTypeGroup;
 
 /// Strips trailing slashes from a server address.
 + (NSString *)normalizedServerAddress:(nullable NSString *)address;
+
+/// Extracts the prefix ending with "/wiki/publish/" from a full published URL.
++ (nullable NSString *)extractPublicUrlPrefixFromURL:(nullable NSString *)url;
+
+/// Normalizes an explicit publish URL prefix or base service URL into ".../wiki/publish/".
++ (nullable NSString *)normalizedPublicUrlPrefix:(nullable NSString *)prefixOrBaseURL;
 
 /// Publish URL prefix ending with "/wiki/publish/". Preserves any configured public
 /// domain in `publicUrl` before falling back to `address`.

@@ -20,7 +20,12 @@ FOUNDATION_EXPORT NSString *SeafWikiPublishErrorMessage(id _Nullable JSON,
 
 @interface SeafWikiPublishViewController : UIViewController
 
+/// A validated details response. The monotonic request start orders it against concurrent list loads.
+@property (nonatomic, copy, nullable) void (^onPublishInfoLoaded)(SeafWikiInfo *wiki, CFTimeInterval startedAt);
+/// Fired when publish or unpublish is confirmed succeeded by the server.
 @property (nonatomic, copy, nullable) void (^onPublishStateChanged)(SeafWikiInfo *wiki);
+/// Fired when a write request finishes with an uncertain outcome (timeout, network loss, or 5xx).
+@property (nonatomic, copy, nullable) void (^onPublishRefreshNeeded)(void);
 @property (nonatomic, copy, nullable) void (^onViewPublishedWiki)(SeafWikiInfo *wiki, NSString *publicUrl);
 
 - (instancetype)initWithWiki:(SeafWikiInfo *)wiki connection:(SeafConnection *)connection;
