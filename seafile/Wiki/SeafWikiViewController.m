@@ -32,6 +32,10 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, strong) NSArray *sections; // array of arrays; each section = @[SeafWikiGroup, SeafWikiInfo, ...]
 @property (nonatomic, assign) NSUInteger loadGeneration;
+@property (nonatomic, assign) CFTimeInterval displayedListStartedAt;
+@property (nonatomic, assign) CFTimeInterval pendingListStartedAt;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, SeafWikiInfo *> *pendingPublishUpdates;
+@property (nonatomic, copy, nullable) NSString *knownPublicUrlPrefix;
 @property (nonatomic, assign) BOOL needsSilentRefresh;
 @end
 
@@ -71,6 +75,9 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
         _connection = connection;
         _sections = @[];
         _loadGeneration++;
+        _displayedListStartedAt = 0;
+        _pendingPublishUpdates = nil;
+        _knownPublicUrlPrefix = nil;
         _needsSilentRefresh = NO;
         // Clear the placeholder until the new connection's data has loaded.
         self.collectionView.backgroundView = nil;
@@ -165,6 +172,9 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
 - (void)loadData {
     if (!_connection) return;
     NSUInteger currentGen = ++_loadGeneration;
+    NSString *account = [_connection.accountIdentifier copy];
+    self.pendingListStartedAt = CACurrentMediaTime();
+    self.pendingPublishUpdates = [NSMutableDictionary dictionary];
 
     if (_sections.count == 0) {
         [_loadingView showInView:self.view];
@@ -209,31 +219,83 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
         if (currentGen != self.loadGeneration) return; // connection changed, discard stale response
         [self.refreshControl endRefreshing];
         [self.loadingView dismiss];
+        if (![account isEqualToString:self.connection.accountIdentifier]) {
+            self.pendingPublishUpdates = nil;
+            return;
+        }
 
         // Render whatever succeeded; deliberately more lenient than Android.
         if ((wiki1Failed || wiki2Failed) && self.isVisible)
             [SVProgressHUD showErrorWithStatus:NSLocalizedString(@"Failed to load wikis", @"Seafile")];
 
-        if (!wiki1JSON && !wiki2JSON) {
+        if (wiki1Failed && wiki2Failed) {
+            self.pendingPublishUpdates = nil;
             [self updateEmptyState];
             return;
         }
-        [self processWiki1:wiki1JSON wiki2:wiki2JSON];
+        if (!wiki2Failed) {
+            self.displayedListStartedAt = self.pendingListStartedAt;
+        }
+        [self applyWiki1:wiki1JSON wiki1Failed:wiki1Failed wiki2:wiki2JSON wiki2Failed:wiki2Failed];
+        self.pendingPublishUpdates = nil;
     });
 }
 
 - (void)processWiki1:(NSDictionary *)wiki1JSON wiki2:(NSDictionary *)wiki2JSON {
+    [self applyWiki1:wiki1JSON wiki1Failed:NO wiki2:wiki2JSON wiki2Failed:NO];
+}
+
+- (void)applyWiki1:(nullable NSDictionary *)wiki1JSON
+       wiki1Failed:(BOOL)wiki1Failed
+             wiki2:(nullable NSDictionary *)wiki2JSON
+       wiki2Failed:(BOOL)wiki2Failed {
     NSMutableArray<SeafWikiInfo *> *mineList = [NSMutableArray new];
     NSMutableArray<SeafWikiInfo *> *sharedList = [NSMutableArray new];
     NSMutableDictionary<NSString *, NSMutableArray<SeafWikiInfo *> *> *groupMap = [NSMutableDictionary new];
     NSMutableArray<SeafWikiInfo *> *oldList = [NSMutableArray new];
+    NSMutableArray *preservedWiki2Sections = [NSMutableArray new];
+    NSMutableArray *preservedOldSections = [NSMutableArray new];
+
+    for (NSArray *existingSection in self.sections) {
+        if (existingSection.count <= 1) continue;
+        SeafWikiInfo *firstItem = existingSection[1];
+        BOOL isOldSection = [firstItem.type isEqualToString:SeafWikiTypeOld];
+        if (isOldSection && wiki1Failed) {
+            [preservedOldSections addObject:existingSection];
+        } else if (!isOldSection && wiki2Failed) {
+            for (NSUInteger i = 1; i < existingSection.count; i++) {
+                SeafWikiInfo *info = existingSection[i];
+                if ([info.type isEqualToString:SeafWikiTypeMine]) {
+                    SeafWikiInfo *details = info.wikiId.length ? self.pendingPublishUpdates[info.wikiId] : nil;
+                    if (details) [self mergePublishInfo:details intoWiki:info];
+                }
+                if (!info.publicUrlPrefix.length && self.knownPublicUrlPrefix.length) {
+                    info.publicUrlPrefix = self.knownPublicUrlPrefix;
+                }
+            }
+            [preservedWiki2Sections addObject:existingSection];
+        }
+    }
 
     // Parse wiki2
-    if (wiki2JSON) {
+    if (!wiki2Failed && wiki2JSON) {
+        NSString *topPrefix = [SeafWikiInfo normalizedPublicUrlPrefix:wiki2JSON[@"public_url_prefix"]]
+            ?: [SeafWikiInfo normalizedPublicUrlPrefix:wiki2JSON[@"service_url"]];
+        if (topPrefix.length > 0) {
+            self.knownPublicUrlPrefix = topPrefix;
+        }
+
+        NSMutableArray<SeafWikiInfo *> *allParsedWiki2 = [NSMutableArray new];
         NSArray *wikis = wiki2JSON[@"wikis"];
         for (NSDictionary *w in wikis) {
             SeafWikiInfo *info = [[SeafWikiInfo alloc] initWithWiki2JSON:w];
-            if ([info.type isEqualToString:@"mine"]) {
+            if (info.publicUrlPrefix.length > 0 && !self.knownPublicUrlPrefix.length) {
+                self.knownPublicUrlPrefix = info.publicUrlPrefix;
+            }
+            [allParsedWiki2 addObject:info];
+            if ([info.type isEqualToString:SeafWikiTypeMine]) {
+                SeafWikiInfo *details = info.wikiId.length ? self.pendingPublishUpdates[info.wikiId] : nil;
+                if (details) [self mergePublishInfo:details intoWiki:info];
                 [mineList addObject:info];
             } else if ([info.type isEqualToString:@"shared"]) {
                 [sharedList addObject:info];
@@ -250,15 +312,27 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
                 info.groupName = groupName;
                 info.groupId = [groupId longLongValue];
                 info.groupOwner = gw[@"owner"];
+                if (info.publicUrlPrefix.length > 0 && !self.knownPublicUrlPrefix.length) {
+                    self.knownPublicUrlPrefix = info.publicUrlPrefix;
+                }
+                [allParsedWiki2 addObject:info];
                 NSString *key = [NSString stringWithFormat:@"%@-%@", groupId, groupName];
                 if (!groupMap[key]) groupMap[key] = [NSMutableArray new];
                 [groupMap[key] addObject:info];
             }
         }
+
+        if (self.knownPublicUrlPrefix.length > 0) {
+            for (SeafWikiInfo *info in allParsedWiki2) {
+                if (!info.publicUrlPrefix.length) {
+                    info.publicUrlPrefix = self.knownPublicUrlPrefix;
+                }
+            }
+        }
     }
 
     // Parse wiki1 (legacy)
-    if (wiki1JSON) {
+    if (!wiki1Failed && wiki1JSON) {
         NSArray *data = wiki1JSON[@"data"];
         for (NSDictionary *w in data) {
             SeafWikiInfo *info = [[SeafWikiInfo alloc] initWithWiki1JSON:w];
@@ -269,34 +343,40 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
     // Build sections
     NSMutableArray *sections = [NSMutableArray new];
 
-    if (mineList.count > 0) {
-        SeafWikiGroup *header = [[SeafWikiGroup alloc] initWithTitle:NSLocalizedString(@"My Wikis", @"Seafile") iconName:@"icon_my_libraries"];
-        NSMutableArray *section = [NSMutableArray arrayWithObject:header];
-        [section addObjectsFromArray:mineList];
-        [sections addObject:section];
+    if (wiki2Failed) {
+        [sections addObjectsFromArray:preservedWiki2Sections];
+    } else {
+        if (mineList.count > 0) {
+            SeafWikiGroup *header = [[SeafWikiGroup alloc] initWithTitle:NSLocalizedString(@"My Wikis", @"Seafile") iconName:@"icon_my_libraries"];
+            NSMutableArray *section = [NSMutableArray arrayWithObject:header];
+            [section addObjectsFromArray:mineList];
+            [sections addObject:section];
+        }
+
+        if (sharedList.count > 0) {
+            SeafWikiGroup *header = [[SeafWikiGroup alloc] initWithTitle:NSLocalizedString(@"Shared to me", @"Seafile") iconName:@"icon_shared_with_me"];
+            NSMutableArray *section = [NSMutableArray arrayWithObject:header];
+            [section addObjectsFromArray:sharedList];
+            [sections addObject:section];
+        }
+
+        // Literal sort matches Android's TreeMap ordering and keeps section order stable.
+        NSArray<NSString *> *sortedGroupKeys = [groupMap.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            return [a compare:b options:NSLiteralSearch];
+        }];
+        for (NSString *key in sortedGroupKeys) {
+            NSArray<SeafWikiInfo *> *items = groupMap[key];
+            NSString *title = items.firstObject.groupName ?: NSLocalizedString(@"Group", @"Seafile");
+            SeafWikiGroup *header = [[SeafWikiGroup alloc] initWithTitle:title iconName:@"icon_shared_with_all"];
+            NSMutableArray *section = [NSMutableArray arrayWithObject:header];
+            [section addObjectsFromArray:items];
+            [sections addObject:section];
+        }
     }
 
-    if (sharedList.count > 0) {
-        SeafWikiGroup *header = [[SeafWikiGroup alloc] initWithTitle:NSLocalizedString(@"Shared to me", @"Seafile") iconName:@"icon_shared_with_me"];
-        NSMutableArray *section = [NSMutableArray arrayWithObject:header];
-        [section addObjectsFromArray:sharedList];
-        [sections addObject:section];
-    }
-
-    // Literal sort matches Android's TreeMap ordering and keeps section order stable.
-    NSArray<NSString *> *sortedGroupKeys = [groupMap.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-        return [a compare:b options:NSLiteralSearch];
-    }];
-    for (NSString *key in sortedGroupKeys) {
-        NSArray<SeafWikiInfo *> *items = groupMap[key];
-        NSString *title = items.firstObject.groupName ?: NSLocalizedString(@"Group", @"Seafile");
-        SeafWikiGroup *header = [[SeafWikiGroup alloc] initWithTitle:title iconName:@"icon_shared_with_all"];
-        NSMutableArray *section = [NSMutableArray arrayWithObject:header];
-        [section addObjectsFromArray:items];
-        [sections addObject:section];
-    }
-
-    if (oldList.count > 0) {
+    if (wiki1Failed) {
+        [sections addObjectsFromArray:preservedOldSections];
+    } else if (oldList.count > 0) {
         SeafWikiGroup *header = [[SeafWikiGroup alloc] initWithTitle:NSLocalizedString(@"Old Wikis", @"Seafile") iconName:@"icon_shared_with_all"];
         NSMutableArray *section = [NSMutableArray arrayWithObject:header];
         [section addObjectsFromArray:oldList];
@@ -469,14 +549,65 @@ static const CGFloat kGridSpacing = 12.0;   // between cards, both axes
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)mergePublishInfo:(SeafWikiInfo *)details intoWiki:(SeafWikiInfo *)wiki {
+    if (wiki == details) return;
+    // Keep list metadata, including a custom public URL prefix.
+    if (!wiki.publicUrl.length) wiki.publicUrl = details.publicUrl;
+    if (!wiki.publicUrlPrefix.length && details.publicUrlPrefix.length) {
+        wiki.publicUrlPrefix = details.publicUrlPrefix;
+    }
+    if (details.supportsServerRender) wiki.supportsServerRender = YES;
+    [wiki updatePublishStateWithSuffix:details.publicUrlSuffix
+                    enableServerRender:details.supportsServerRender ? details.enableServerRender : wiki.enableServerRender
+                         serverAddress:self.connection.address];
+}
+
+- (void)syncPublishInfo:(SeafWikiInfo *)details startedAt:(CFTimeInterval)startedAt {
+    if (!details.wikiId.length || startedAt < self.displayedListStartedAt) return;
+    // An older list request may still replace these objects after the sheet closes.
+    if (self.pendingPublishUpdates && startedAt >= self.pendingListStartedAt) {
+        self.pendingPublishUpdates[details.wikiId] = details;
+    }
+    for (NSUInteger section = 0; section < self.sections.count; section++) {
+        NSArray *items = self.sections[section];
+        for (NSUInteger i = 1; i < items.count; i++) {
+            SeafWikiInfo *wiki = items[i];
+            if (![wiki.type isEqualToString:SeafWikiTypeMine] || ![wiki.wikiId isEqualToString:details.wikiId]) continue;
+            [self mergePublishInfo:details intoWiki:wiki];
+            NSIndexPath *path = [NSIndexPath indexPathForItem:i - 1 inSection:section];
+            SeafWikiCell *cell = (SeafWikiCell *)[self.collectionView cellForItemAtIndexPath:path];
+            if (cell && cell.publishBadge.hidden == wiki.isPublished) {
+                [self.collectionView reconfigureItemsAtIndexPaths:@[path]];
+            }
+            return;
+        }
+    }
+}
+
 - (void)presentPublishSheetForWiki:(SeafWikiInfo *)wiki {
-    SeafWikiPublishViewController *vc = [[SeafWikiPublishViewController alloc] initWithWiki:wiki connection:_connection];
+    if (!wiki.publicUrlPrefix.length && self.knownPublicUrlPrefix.length) {
+        wiki.publicUrlPrefix = self.knownPublicUrlPrefix;
+    }
+    SeafConnection *connection = self.connection;
+    NSString *account = [connection.accountIdentifier copy];
+    SeafWikiPublishViewController *vc = [[SeafWikiPublishViewController alloc] initWithWiki:wiki connection:connection];
     __weak typeof(self) weakSelf = self;
+    BOOL (^isCurrentAccount)(void) = ^BOOL{
+        return weakSelf.connection == connection && [account isEqualToString:connection.accountIdentifier];
+    };
+    vc.onPublishInfoLoaded = ^(SeafWikiInfo *updatedWiki, CFTimeInterval startedAt) {
+        if (isCurrentAccount()) [weakSelf syncPublishInfo:updatedWiki startedAt:startedAt];
+    };
     vc.onPublishStateChanged = ^(SeafWikiInfo *updatedWiki) {
+        if (!isCurrentAccount()) return;
+        [weakSelf syncPublishInfo:updatedWiki startedAt:CACurrentMediaTime()];
         [weakSelf loadData];
     };
+    vc.onPublishRefreshNeeded = ^{
+        if (isCurrentAccount()) [weakSelf loadData];
+    };
     vc.onViewPublishedWiki = ^(SeafWikiInfo *updatedWiki, NSString *publicUrl) {
-        [weakSelf openPublishedWiki:updatedWiki];
+        if (isCurrentAccount()) [weakSelf openPublishedWiki:updatedWiki];
     };
     [self presentViewController:vc animated:YES completion:nil];
 }

@@ -192,7 +192,6 @@ static AFHTTPRequestSerializer <AFURLRequestSerialization> * _requestSerializer;
         NSDictionary *ainfo = [SeafStorage.sharedObject objectForKey:infoKey];
         if (ainfo) {
             _info = [ainfo mutableCopy];
-            Debug("Loaded account info from %@: %@", infoKey, ainfo);
             _token = [_info objectForKey:@"token"];
         } else {
             ainfo = [SeafStorage.sharedObject objectForKey:url];
@@ -212,7 +211,6 @@ static AFHTTPRequestSerializer <AFURLRequestSerialization> * _requestSerializer;
     _clientIdentityKey = [_info objectForKey:@"identity"];
     if (_clientIdentityKey) {
         _clientCred = [SeafStorage.sharedObject getCredentialForKey:_clientIdentityKey];
-        Debug("Load client identity: %@, %@", _clientIdentityKey, self.clientCred);
     }
     
     // One-time setting migrations (must be after _settings is loaded)
@@ -849,7 +847,6 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 }
 
 - (void)saveRepo:(NSString *)repoId password:(NSString *)password {
-    Debug("save repo %@ password %@", repoId, password);
     NSMutableDictionary *repopasswds = [NSMutableDictionary dictionaryWithDictionary:(NSDictionary*)[_info objectForKey:@"repopassword"]];
     if (!repopasswds) {
         repopasswds = [[NSMutableDictionary alloc] init];
@@ -869,7 +866,6 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 }
 - (void)saveRepo:(NSString *_Nonnull)repoId encInfo:(NSDictionary *_Nonnull)encInfo
 {
-    Debug("save repo %@ enc info %@", repoId, encInfo);
     NSMutableDictionary *repoInfos = [NSMutableDictionary dictionaryWithDictionary:(NSDictionary*)[_info objectForKey:@"repoInfo"]];
     if (!repoInfos) {
         repoInfos = [[NSMutableDictionary alloc] init];
@@ -950,7 +946,7 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
             *credential = [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
             BOOL valid = SeafServerTrustIsValid(challenge.protectionSpace.serverTrust);
-            Debug("Server cert is valid: %d, delegate=%@, inCheckCert=%d, credential:%@", valid, self.delegate, self.inCheckCert, *credential);
+            Debug("Server cert is valid: %d, inCheckCert=%d", valid, self.inCheckCert);
             if (valid) {
                 [[NSFileManager defaultManager] removeItemAtPath:[self certPathForHost:challenge.protectionSpace.host] error:nil];
                 if ([challenge.protectionSpace.host isEqualToString:self.host]) {
@@ -1103,7 +1099,6 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
 
 - (void)saveAccountInfo
 {
-    Debug("Save account info to %@: %@", self.accountIdentifier, _info);
     [SeafStorage.sharedObject setObject:_info forKey:self.accountIdentifier];
     [SeafStorage.sharedObject synchronize];
 }
@@ -1114,7 +1109,6 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
               success:
      ^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON) {
          NSDictionary *account = JSON;
-         Debug("account detail:%@", account);
          [Utils dict:self->_info setObject:[account objectForKey:@"total"] forKey:@"total"];
          [Utils dict:self->_info setObject:[account objectForKey:@"email"] forKey:@"email"];
          [Utils dict:self->_info setObject:[account objectForKey:@"usage"] forKey:@"usage"];
@@ -1169,13 +1163,11 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
     });
 }
 
--(void)showDeserializedError:(NSError *)error
+static void SeafLogRequestError(NSURLRequest *request, NSHTTPURLResponse *response, NSError *error)
 {
-    NSData *data = [error.userInfo objectForKey:@"com.alamofire.serialization.response.error.data"];
-    if (data && [data isKindOfClass:[NSData class]]) {
-        NSString *str __attribute__((unused)) = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        Debug("%@ DeserializedErro: %@", _address, str);
-    }
+    if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) return;
+    // URLs, response bodies and NSError.userInfo can contain credentials.
+    Warning("%@ failed: HTTP %ld, %@ (%ld)", request.HTTPMethod, (long)response.statusCode, error.domain, (long)error.code);
 }
 
 /*
@@ -1198,7 +1190,7 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
     AFHTTPSessionManager *manager = self.loginMgr;
     manager.responseSerializer = [AFJSONResponseSerializer serializer];
 
-    Debug("Login: %@ %@", url, username);
+    Debug("Login: %@", request.URL.host);
     NSURLSessionDataTask *dataTask = [manager dataTaskWithRequest:request uploadProgress:^(NSProgress * _Nonnull uploadProgress) {
         
     } downloadProgress:^(NSProgress * _Nonnull downloadProgress) {
@@ -1206,8 +1198,7 @@ static NSString *const kSeafThumbnailServerAvailableKey = @"thumbnailServerAvail
     } completionHandler:^(NSURLResponse * _Nonnull response, id  _Nullable responseObject, NSError * _Nullable error) {
         NSHTTPURLResponse *resp = (NSHTTPURLResponse *)response;
         if (error) {
-            Warning("Error: %@, response:%@", error, responseObject);
-            [self showDeserializedError:error];
+            SeafLogRequestError(request, resp, error);
             [self.loginDelegate loginFailed:self response:resp error:error];
         } else {
             [self.loginDelegate clearEditedAccount];//for after edited login account
@@ -1277,7 +1268,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
 // Private helper method to handle 401 Unauthorized errors
 - (void)handleUnauthorizedErrorResponse:(NSHTTPURLResponse *)response {
     NSString *wiped = [response.allHeaderFields objectForKey:@"X-Seafile-Wiped"];
-    Debug(@"handleUnauthorizedErrorResponse - wiped: %@ for URL: %@", wiped, response.URL.absoluteString);
+    Debug(@"handleUnauthorizedErrorResponse - wiped: %@", wiped);
     @synchronized(self) {
         if (![self authorized]) { // Check if already unauthorized or no token
             Debug(@"handleUnauthorizedErrorResponse - Already unauthorized or no token, returning.");
@@ -1315,7 +1306,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
         customRequest.timeoutInterval = timeout;
         request = customRequest;
     }
-    Debug("Request: %@", request.URL);
+    Debug("Request: %@ %@", method, request.URL.host);
 
     NSURLSessionDataTask *task = [self.sessionMgr dataTaskWithRequest:request uploadProgress:^(NSProgress * _Nonnull uploadProgress) {
         
@@ -1324,8 +1315,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
     } completionHandler:^(NSURLResponse * _Nonnull response, id  _Nullable responseObject, NSError * _Nullable error) {
         NSHTTPURLResponse *resp = (NSHTTPURLResponse *)response;
         if (error) {
-            [self showDeserializedError:error];
-            Warning("resp=%ld %@, delegate=%@, url=%@, Error: %@", (long)resp.statusCode, responseObject, self.delegate, url, error);
+            SeafLogRequestError(request, resp, error);
             if (failure) failure(request, resp, responseObject, error);
             if (resp.statusCode == HTTP_ERR_UNAUTHORIZED) {
                 [self handleUnauthorizedErrorResponse:resp];
@@ -1350,7 +1340,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
             success:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nonnull response, id _Nonnull JSON))success
             failure:(void (^ _Nullable)(NSURLRequest * _Nonnull request, NSHTTPURLResponse * _Nullable response, id _Nullable JSON, NSError * _Nullable error))failure
 {
-    Debug("PreparedRequest: %@", request.URL);
+    Debug("PreparedRequest: %@ %@", request.HTTPMethod, request.URL.host);
     NSURLSessionDataTask *task = [self.sessionMgr dataTaskWithRequest:request uploadProgress:^(NSProgress * _Nonnull uploadProgress) {
         
     } downloadProgress:^(NSProgress * _Nonnull downloadProgress) {
@@ -1358,8 +1348,7 @@ static const int kSeafThumbnailApiSize = SEAF_THUMB_PIXEL_SIZE;
     } completionHandler:^(NSURLResponse * _Nonnull response, id  _Nullable responseObject, NSError * _Nullable error) {
         NSHTTPURLResponse *resp = (NSHTTPURLResponse *)response;
         if (error) {
-            [self showDeserializedError:error];
-            Warning("prepared req error: resp=%ld %@, url=%@, Error: %@", (long)resp.statusCode, responseObject, request.URL, error);
+            SeafLogRequestError(request, resp, error);
             if (failure) failure(request, resp, responseObject, error);
         } else {
             if (success) success(request, resp, responseObject);
