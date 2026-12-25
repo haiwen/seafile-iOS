@@ -1,21 +1,18 @@
 //
-//  SeafShareDirViewController.m
+//  SeafUploadDestinationDirViewController.m
 //  seafilePro
 //
-//  Created by three on 2018/8/2.
-//  Copyright © 2018年 Seafile. All rights reserved.
+//  Directory browser used inside SeafUploadDestinationViewController.
 //
 
-#import "SeafShareDirViewController.h"
+#import "SeafUploadDestinationDirViewController.h"
 #import "UIViewController+Extend.h"
 #import "UIScrollView+SVPullToRefresh.h"
 #import "Utils.h"
 #import "Debug.h"
 #import "ExtentedString.h"
 #import "SeafGlobal.h"
-
 #import "SeafFileOperationManager.h"
-#import "SeafFileViewController.h"
 #import "SeafCell.h"
 #import "FileSizeFormatter.h"
 #import "SeafDateFormatter.h"
@@ -24,7 +21,7 @@
 #import "SeafRepos.h"
 #import "SeafBase+Display.h"
 
-@interface SeafShareDirViewController ()<SeafDentryDelegate, UITableViewDelegate, UITableViewDataSource>
+@interface SeafUploadDestinationDirViewController () <SeafDentryDelegate, UITableViewDelegate, UITableViewDataSource>
 
 @property (strong, nonatomic) SeafDir *directory;
 @property (copy, nonatomic) NSArray *subDirs;
@@ -32,13 +29,11 @@
 
 @property (strong, nonatomic) UIActivityIndicatorView *loadingView;
 @property (strong, nonatomic) UITableView *tableView;
-/// Rounded clip pinned to the visible area of the file-list card so the card keeps
-/// its rounded frame while scrolling (the per-cell corners only round the first/last row).
 @property (strong, nonatomic) CALayer *cardCornerMaskLayer;
 
 @end
 
-@implementation SeafShareDirViewController
+@implementation SeafUploadDestinationDirViewController
 
 @dynamic currentDirectory;
 
@@ -50,8 +45,6 @@
     if (self = [super init]) {
         _directory = directory;
         _directory.delegate = self;
-        // Always force-refresh from server so the listing reflects files uploaded
-        // in a prior share session (stale cache would hide newly uploaded files).
         [_directory loadContent:YES];
     }
     return self;
@@ -59,10 +52,9 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    
+
     [SeafTheme applyPreferenceToViewController:self];
-    
-    // All lists use plain style so section headers stick to the top while scrolling.
+
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
@@ -90,25 +82,19 @@
     self.navigationController.toolbar.scrollEdgeAppearance = toolbarAppearance;
 
     self.tableView.sectionHeaderTopPadding = 0;
-    
     self.navigationController.navigationBar.tintColor = BAR_COLOR;
-
-    NSMutableArray *items = [NSMutableArray array];
-    
-    self.navigationItem.rightBarButtonItems = items;
+    self.navigationItem.rightBarButtonItems = @[];
     [self refreshView];
-    
+
     __weak typeof(self) weakSelf = self;
     [self.tableView addPullToRefresh:[SVArrowPullToRefreshView class] withActionHandler:^{
         weakSelf.directory.delegate = weakSelf;
         [weakSelf reloadContent];
     }];
-    
-    // Register cells
+
     [self.tableView registerNib:[UINib nibWithNibName:@"SeafCell" bundle:nil] forCellReuseIdentifier:@"SeafCell"];
     [self.tableView registerNib:[UINib nibWithNibName:@"SeafDirCell" bundle:nil] forCellReuseIdentifier:@"SeafDirCell"];
     if (self.useDestinationStyle) {
-        // Match SeafFileViewController list chrome (card cells, margins, separators).
         UIView *bgView = [[UIView alloc] initWithFrame:self.tableView.bounds];
         bgView.backgroundColor = kPrimaryBackgroundColor;
         self.tableView.backgroundView = bgView;
@@ -123,19 +109,13 @@
         self.tableView.backgroundView = bgView;
     }
     self.view.backgroundColor = kPrimaryBackgroundColor;
-    
-    // Add blank top space similar to SeafFileViewController (skip in dest style)
+
     if (!self.useDestinationStyle) {
         self.tableView.tableHeaderView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 10.0)];
     }
-    
-    // Adjust safe-area insets
+
     [self updateTableInsets];
-    // The rounded card mask is installed lazily in updateCardCornerMask once the table
-    // has a valid (non-zero) bounds, driven by viewDidLayoutSubviews.
 }
-
-
 
 - (void)reloadContent {
     [self.directory loadContent:YES];
@@ -144,8 +124,6 @@
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     self.navigationController.toolbarHidden = YES;
-    // Clear stale selection left from a prior push so labels don't render
-    // with SeafCell's white highlightedColor (invisible on light backgrounds).
     if (self.useDestinationStyle) {
         for (NSIndexPath *path in [self.tableView indexPathsForSelectedRows] ?: @[]) {
             [self.tableView deselectRowAtIndexPath:path animated:NO];
@@ -157,18 +135,12 @@
     return self.useDestinationStyle && [_directory isKindOfClass:[SeafRepos class]];
 }
 
-/// A sub-directory file list (single section, no group headers). The card here is the
-/// union of the per-cell white backgrounds inset by SEAF_CARD_HORIZONTAL_PADDING.
 - (BOOL)isFileListCardMode {
     return self.useDestinationStyle && ![_directory isKindOfClass:[SeafRepos class]];
 }
 
 #pragma mark - Card corner mask (rounded frame while scrolling)
 
-// The per-cell logic only rounds the first/last row, so once those rows scroll off the
-// card looks square-edged. Clip the table content to a rounded rect that stays pinned to
-// the visible viewport (updated on scroll/layout) so the rounded frame is always shown.
-// Not applied in root repos mode, whose group headers live outside the cards.
 - (void)updateCardCornerMask {
     if (![self isFileListCardMode]) return;
     UITableView *tv = self.tableView;
@@ -177,9 +149,8 @@
     CGFloat w = tv.bounds.size.width - 2 * SEAF_CARD_HORIZONTAL_PADDING;
     CGFloat y = tv.contentOffset.y + top;
     CGFloat h = tv.bounds.size.height - top;
-    if (w <= 0 || h <= 0) return; // Not laid out yet; avoid a zero-frame mask hiding the table.
+    if (w <= 0 || h <= 0) return;
 
-    // Install the mask lazily so it is only ever assigned with a valid frame.
     if (!self.cardCornerMaskLayer) {
         CALayer *mask = [CALayer layer];
         mask.backgroundColor = [UIColor blackColor].CGColor;
@@ -190,7 +161,6 @@
         self.tableView.showsHorizontalScrollIndicator = NO;
     }
 
-    // Follow contentOffset every frame; suppress the implicit position animation.
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.cardCornerMaskLayer.frame = CGRectMake(x, y, w, h);
@@ -220,11 +190,11 @@
     [self setupNavigationItems];
 }
 
-#pragma mark- action
+#pragma mark - Actions
+
 - (void)createFolder {
     [self popupInputView:NSLocalizedString(@"New Folder", @"Seafile") placeholder:NSLocalizedString(@"New folder name", @"Seafile") secure:false handler:^(NSString *input) {
         if (input == nil) {
-            // User tapped cancel; simply return without any prompt
             return;
         }
         if (input.length == 0) {
@@ -241,14 +211,11 @@
             if (!success) {
                 [self alertWithTitle:NSLocalizedString(@"Failed to create folder", @"Seafile") handler:nil];
             } else {
-                // Reload directory so the newly-created folder appears in the list
                 [self reloadContent];
             }
         }];
     }];
 }
-
-
 
 #pragma mark - Table view data source
 
@@ -274,15 +241,11 @@
 
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     if ([self isRootReposMode]) {
-        // Section 0 (personal libraries) only shows its title header when it has content
         if (section == 0 && [self tableView:tableView numberOfRowsInSection:0] == 0) {
             return CGFLOAT_MIN;
         }
-        // Match the main app's file list section header height (SeafHeaderView).
         return 45.0;
     }
-    // Sub-directory: no section header. The "Return to previous level" bar is a
-    // fixed header managed by SeafShareDestinationViewController.
     if (self.useDestinationStyle) return CGFLOAT_MIN;
     return 0.01;
 }
@@ -297,8 +260,6 @@
     return nil;
 }
 
-/// Group title header for root repos mode (labels outside cards).
-/// Opaque background so scrolled content doesn't bleed through while the header is pinned.
 - (UIView *)buildGroupHeaderForSection:(NSInteger)section {
     NSString *text = [self repoGroupTitleForSection:section] ?: @"";
     UIView *header = [[UIView alloc] initWithFrame:CGRectZero];
@@ -306,9 +267,6 @@
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     label.text = text;
-    // Match the main app's file list header style (SeafHeaderView): secondaryText color,
-    // 15pt regular, vertically centered. Content sits flush under the tabs bar, so
-    // centering here keeps equal space above the title and below it to the first card.
     label.textColor = [SeafTheme secondaryText];
     label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
     [header addSubview:label];
@@ -321,7 +279,6 @@
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
-    if ([self isRootReposMode]) return CGFLOAT_MIN;
     return CGFLOAT_MIN;
 }
 
@@ -357,7 +314,7 @@
         if ([entry isKindOfClass:[SeafDir class]]) {
             [arr addObject:entry];
         } else if ([entry isKindOfClass:[SeafFile class]]) {
-            [arr addObject:entry]; // Files shown but not selectable
+            [arr addObject:entry];
         }
     }
     _destDisplayItems = [arr copy];
@@ -374,7 +331,7 @@
             return [[self buildDestDisplayItems] objectAtIndex:indexPath.row];
         }
         return [self.subDirs objectAtIndex:indexPath.row];
-    } @catch(NSException *exception) {
+    } @catch (NSException *exception) {
         return nil;
     }
 }
@@ -418,7 +375,6 @@
 
         [self setCellSeparatorAndCorner:cell andIndexPath:indexPath];
 
-        // Files: shown but dimmed and not selectable in destination picker
         if ([entry isKindOfClass:[SeafFile class]]) {
             cell.imageView.alpha = 0.4;
             cell.textLabel.alpha = 0.4;
@@ -428,27 +384,23 @@
         return cell;
     }
 
-    // Original SeafCell path
     SeafCell *cell = [tableView dequeueReusableCellWithIdentifier:@"SeafCell" forIndexPath:indexPath];
     [cell reset];
 
     cell.textLabel.text = entry.name;
     cell.imageView.image = entry.icon;
     cell.moreButton.hidden = YES;
-
-    // Detail text for repo shows size/date, for folder blank
     cell.detailTextLabel.text = [entry displayDetailText];
 
     [self setCellSeparatorAndCorner:cell andIndexPath:indexPath];
 
-    // Hide cache/progress etc in this list
     cell.cacheStatusView.hidden = YES;
     [cell.cacheStatusWidthConstraint setConstant:0.0f];
 
     return cell;
 }
 
-#pragma mark - Cell styling (mirrors SeafFileViewController)
+#pragma mark - Cell styling
 
 - (void)setCellSeparatorAndCorner:(SeafCell *)cell andIndexPath:(NSIndexPath *)indexPath {
     BOOL isFirstCell = (indexPath.row == 0);
@@ -468,14 +420,12 @@
 
 #pragma mark - Table view delegate
 
-
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
     SeafBase *entry = [self getItemAtIndexPath:indexPath];
     if (!entry)
         return [self.tableView performSelector:@selector(reloadData) withObject:nil afterDelay:0.1];
 
-    // Files not selectable in destination style
     if (self.useDestinationStyle && [entry isKindOfClass:[SeafFile class]]) {
         [tableView deselectRowAtIndexPath:indexPath animated:YES];
         return;
@@ -497,19 +447,20 @@
             if (!cell) return;
             @try {
                 [self.tableView reloadRowsAtIndexPaths:[NSArray arrayWithObject:indexPath] withRowAnimation:UITableViewRowAnimationNone];
-            } @catch(NSException *exception) {
+            } @catch (NSException *exception) {
                 Warning("Failed to reload cell %@: %@", indexPath, exception);
             }
-        } else
+        } else {
             [self.tableView reloadData];
+        }
     });
 }
 
 - (void)pushViewControllerDir:(SeafDir *)dir {
-    SeafShareDirViewController *controller = [[SeafShareDirViewController alloc] initWithSeafDir:dir];
+    SeafUploadDestinationDirViewController *controller = [[SeafUploadDestinationDirViewController alloc] initWithSeafDir:dir];
     controller.browseOnly = self.browseOnly;
     controller.useDestinationStyle = self.useDestinationStyle;
-    [self.navigationController pushViewController:controller animated:true];
+    [self.navigationController pushViewController:controller animated:YES];
 }
 
 - (void)popupSetRepoPassword:(SeafRepo *)repo {
@@ -536,29 +487,24 @@
 }
 
 #pragma mark - SeafDentryDelegate
+
 - (void)download:(SeafBase *)entry progress:(float)progress {
-    
 }
 
 - (void)download:(SeafBase *)entry complete:(BOOL)updated {
-    if (![self isViewLoaded])
-        return;
-    
-    _destDisplayItems = nil; // Clear cached display items
+    if (![self isViewLoaded]) return;
+    _destDisplayItems = nil;
     [self doneLoadingTableViewData];
-    if (_directory == entry)
+    if (_directory == entry) {
         [self refreshView];
+    }
 }
 
 - (void)download:(SeafBase *)entry failed:(NSError *)error {
-    if (_directory != entry)
-        return;
-    
+    if (_directory != entry) return;
     [self doneLoadingTableViewData];
     Warning("Failed to load directory content %@\n", entry.name);
-    if ([_directory hasCache]) {
-        return;
-    } else {
+    if (![_directory hasCache]) {
         [self alertWithTitle:NSLocalizedString(@"Failed to load content of the directory", @"Seafile")];
     }
 }
@@ -567,12 +513,6 @@
     [self.tableView.pullToRefreshView stopAnimating];
 }
 
-- (void)didReceiveMemoryWarning {
-    [super didReceiveMemoryWarning];
-    // Dispose of any resources that can be recreated.
-}
-
-#pragma mark -lazy
 - (void)setDirectory:(SeafDir *)directory {
     _directory = directory;
     _directory.delegate = self;
@@ -601,8 +541,6 @@
     UIEdgeInsets inset = self.tableView.contentInset;
     inset.bottom = bottomInset;
     self.tableView.contentInset = inset;
-    // In card mode the table is clipped to a rounded rect inset by
-    // SEAF_CARD_HORIZONTAL_PADDING, so pull the scroll indicator in to keep it visible.
     UIEdgeInsets indicatorInset = inset;
     if ([self isFileListCardMode]) {
         indicatorInset.right = SEAF_CARD_HORIZONTAL_PADDING;
@@ -610,7 +548,7 @@
     self.tableView.scrollIndicatorInsets = indicatorInset;
 }
 
-#pragma mark - Navigation helpers implementation
+#pragma mark - Navigation helpers
 
 - (void)setupNavigationItems {
     self.navigationItem.title = [_directory isKindOfClass:[SeafRepos class]]
@@ -623,15 +561,5 @@
 - (void)backAction {
     [self.navigationController popViewControllerAnimated:YES];
 }
-
-/*
-#pragma mark - Navigation
-
-// In a storyboard-based application, you will often want to do a little preparation before navigation
-- (void)prepareForSegue:(UIStoryboardSegue *)segue sender:(id)sender {
-    // Get the new view controller using [segue destinationViewController].
-    // Pass the selected object to the new view controller.
-}
-*/
 
 @end

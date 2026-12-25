@@ -7,6 +7,7 @@
 //
 
 #import "SeafShareNavigatioController.h"
+#import "SeafUploadDestinationViewController.h"
 
 @interface SeafShareNavigatioController ()
 
@@ -18,20 +19,7 @@
     [super viewDidLoad];
 
     // Share Extension modal needs a solid opaque navigation bar.
-    // Liquid Glass (configureWithDefaultBackground on iOS 26) renders as a
-    // floating translucent pill, leaving the rest of the bar transparent.
-    // Figma design: gradient #F1F1F1→#F9F9F9; we use #F9F9F9 as the solid fill.
-    UINavigationBarAppearance *appearance = [UINavigationBarAppearance new];
-    [appearance configureWithOpaqueBackground];
-    UIColor *navBarColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
-        if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
-            return [UIColor secondarySystemBackgroundColor];
-        }
-        return [UIColor colorWithRed:249.0/255.0 green:249.0/255.0 blue:249.0/255.0 alpha:1.0];
-    }];
-    appearance.backgroundColor = navBarColor;
-    self.navigationBar.standardAppearance = appearance;
-    self.navigationBar.scrollEdgeAppearance = appearance;
+    [SeafUploadDestinationViewController applyOpaqueNavigationBarAppearanceToNavigationController:self];
 }
 
 

@@ -1,16 +1,12 @@
 //
-//  SeafShareStarredViewController.m
-//  SeafShare
+//  SeafUploadDestinationStarredViewController.m
+//  seafilePro
 //
-//  Starred directory list for share extension.
-//  Uses SeafShareDestCell (the same extension-owned cell as the Recent tab).
-//  Tappable rows (library / directory, not deleted) notify the parent via
-//  directoryTapHandler so the destination picker can jump to Libraries.
-//  Files and deleted items are dimmed and not tappable.
+//  Starred directory list for shared upload destination picker.
 //
 
-#import "SeafShareStarredViewController.h"
-#import "SeafShareDestCell.h"
+#import "SeafUploadDestinationStarredViewController.h"
+#import "SeafUploadDestinationCell.h"
 #import "SeafConnection.h"
 #import "SeafStarredFile.h"
 #import "SeafStarredDir.h"
@@ -22,13 +18,13 @@
 #import "Utils.h"
 #import "Debug.h"
 
-@interface SeafShareStarredViewController () <SeafDentryDelegate>
+@interface SeafUploadDestinationStarredViewController () <SeafDentryDelegate>
 
 @property (nonatomic, strong) NSMutableArray *starredItems;
 
 @end
 
-@implementation SeafShareStarredViewController
+@implementation SeafUploadDestinationStarredViewController
 
 - (instancetype)initWithConnection:(SeafConnection *)connection {
     self = [super initWithConnection:connection];
@@ -55,7 +51,6 @@
 }
 
 - (SeafDir *)selectedDirectory {
-    // Starred no longer selects an upload target; navigate to Libraries instead.
     return nil;
 }
 
@@ -145,7 +140,6 @@
     return YES;
 }
 
-/// Resolve a tappable starred entry to a SeafDir for Libraries navigation.
 - (SeafDir *)directoryForEntry:(NSObject *)entry {
     if (![self isEntryTappable:entry]) {
         return nil;
@@ -164,7 +158,7 @@
     return nil;
 }
 
-- (void)updateCellContent:(SeafShareDestCell *)cell file:(SeafStarredFile *)sfile {
+- (void)updateCellContent:(SeafUploadDestinationCell *)cell file:(SeafStarredFile *)sfile {
     NSString *detailText;
     UIColor *textColor;
     if (sfile.isDeleted) {
@@ -182,7 +176,7 @@
     sfile.delegate = self;
 }
 
-- (void)updateCellContent:(SeafShareDestCell *)cell dir:(SeafDir *)entry {
+- (void)updateCellContent:(SeafUploadDestinationCell *)cell dir:(SeafDir *)entry {
     NSString *detailText;
     UIColor *textColor;
     if (entry.isDeleted) {
@@ -199,14 +193,14 @@
     cell.iconView.image = entry.icon;
 }
 
-- (SeafShareDestCell *)cellForEntry:(NSObject *)entry {
+- (SeafUploadDestinationCell *)cellForEntry:(NSObject *)entry {
     NSUInteger index = [self.starredItems indexOfObject:entry];
     if (index == NSNotFound) {
         return nil;
     }
     @try {
         NSIndexPath *path = [NSIndexPath indexPathForRow:index inSection:0];
-        return (SeafShareDestCell *)[self.tableView cellForRowAtIndexPath:path];
+        return (SeafUploadDestinationCell *)[self.tableView cellForRowAtIndexPath:path];
     } @catch (NSException *exception) {
         return nil;
     }
@@ -215,7 +209,7 @@
 #pragma mark - UITableViewDataSource
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    SeafShareDestCell *cell = [tableView dequeueReusableCellWithIdentifier:kShareDestCellId forIndexPath:indexPath];
+    SeafUploadDestinationCell *cell = [tableView dequeueReusableCellWithIdentifier:kUploadDestCellId forIndexPath:indexPath];
     if (indexPath.row >= (NSInteger)self.starredItems.count) {
         return cell;
     }
@@ -232,17 +226,14 @@
     }
 
     BOOL tappable = [self isEntryTappable:entry];
-    // Non-tappable rows (files, and deleted dirs/files) are dimmed.
     CGFloat contentAlpha = tappable ? 1.0f : 0.4f;
     cell.iconView.alpha = contentAlpha;
     cell.titleLabel.alpha = contentAlpha;
     cell.subtitleLabel.alpha = contentAlpha;
 
-    // No checkbox — tapping navigates to Libraries instead of selecting.
     cell.checkboxView.hidden = YES;
     cell.checkboxView.image = nil;
 
-    // Keep separator on every row, including the last (rounded card still clips at bottom).
     cell.separatorInset = UIEdgeInsetsMake(0,
                                            SEAF_SEPARATOR_LEFT_INSET - SEAF_CARD_HORIZONTAL_PADDING,
                                            0,
@@ -279,7 +270,7 @@
     if (![entry isKindOfClass:[SeafStarredFile class]]) {
         return;
     }
-    SeafShareDestCell *cell = [self cellForEntry:entry];
+    SeafUploadDestinationCell *cell = [self cellForEntry:entry];
     if (!cell) {
         return;
     }

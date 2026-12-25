@@ -171,7 +171,6 @@ static BOOL SeafEntriesMatchForPreview(id entry, id previewItem)
 
 @property (strong, retain) NSArray *photos;// Array of photo entries.
 @property (strong, retain) NSArray *thumbs;// Array of thumbnail entries.
-@property SeafUploadFile *ufile; // The file being uploaded.
 @property (nonatomic, strong) NSArray *allItems;// All items in the current directory.
 @property (nonatomic, copy) NSString *allItemsSortKey;// Sort order allItems was fetched with.
 
@@ -2004,7 +2003,7 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
             }
             self.pendingEntriesForOperation = [names copy];
             self.state = STATE_COPY;
-            [self popupDirChooseView:nil];
+            [self popupDirChooseView];
             break;
         }
         case EDITOP_MOVE: { //for selected item
@@ -2017,7 +2016,7 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
             }
             self.pendingEntriesForOperation = [names copy];
             self.state = STATE_MOVE;
-            [self popupDirChooseView:nil];
+            [self popupDirChooseView];
             break;
         }
         case EDITOP_DELETE: {//for selected item
@@ -2252,10 +2251,8 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
     }];
 }
 
-- (void)popupDirChooseView:(SeafUploadFile *)file
+- (void)popupDirChooseView
 {
-    self.ufile = file;
-
     // Collect selected file names for title display in the destination picker
     NSMutableArray<NSString *> *selectedNames = [NSMutableArray new];
     NSArray *idxs = [self selectedEntryIndexPaths];
@@ -3475,12 +3472,6 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
         [self uploadFile:ufile toDir:dir overwrite:false];
 }
 
-- (void)uploadFile:(SeafUploadFile *)file
-{
-    file.delegate = self;
-    [self popupDirChooseView:file];
-}
-
 #pragma mark - SeafDirDelegate
 - (void)chooseDir:(UIViewController *)c dir:(SeafDir *)dstDir
 {
@@ -3504,10 +3495,6 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
     // Then close the directory picker
     [c.navigationController dismissViewControllerAnimated:YES completion:nil];
     
-    if (self.ufile) {
-        return [self uploadFile:self.ufile toDir:dstDir];
-    }
-
     _directory.delegate = self;
 
     // Clear cache after we have consumed it
@@ -4804,7 +4791,7 @@ typedef NS_ENUM(NSInteger, ToolButtonTag) {
             }
             self.pendingEntriesForOperation = [names copy];
             self.state = STATE_COPY;
-            [self popupDirChooseView:nil];
+            [self popupDirChooseView];
             break;
         }
         case ToolButtonMove: {
@@ -4814,7 +4801,7 @@ typedef NS_ENUM(NSInteger, ToolButtonTag) {
             }
             self.pendingEntriesForOperation = [names copy];
             self.state = STATE_MOVE;
-            [self popupDirChooseView:nil];
+            [self popupDirChooseView];
             break;
         }
         case ToolButtonProfile: {

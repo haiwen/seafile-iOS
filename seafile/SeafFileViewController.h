@@ -34,7 +34,6 @@ typedef void(^DownloadCompleteBlock)(NSArray *array, NSString *errorStr);
 @property (strong, nonatomic) SeafLoadingView *loadingView;
 
 - (void)refreshView;
-- (void)uploadFile:(SeafUploadFile *)file;
 - (void)deleteFile:(SeafFile *)file;
 - (void)deleteFile:(SeafFile *)file completion:(void (^)(BOOL success, NSError *error))completion;
 - (void)uploadFile:(SeafUploadFile *)ufile toDir:(SeafDir *)dir overwrite:(BOOL)overwrite;

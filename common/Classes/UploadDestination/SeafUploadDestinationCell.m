@@ -1,20 +1,21 @@
 //
-//  SeafShareDestCell.m
-//  SeafShare
+//  SeafUploadDestinationCell.m
+//  seafilePro
 //
-//  Lightweight destination-style cell for Share Extension.
+//  Lightweight destination-style cell shared by Share Extension, Action Extension,
+//  and main-app external file import Sheet.
 //  Layout metrics match SeafCell.xib (35×35 icon, 15pt title, 12pt subtitle,
 //  top 10 / gap 4 / bottom 12) so Recent and Starred rows share the same height.
 //
 
-#import "SeafShareDestCell.h"
+#import "SeafUploadDestinationCell.h"
 #import "SeafTheme.h"
 
-@interface SeafShareDestCell ()
+@interface SeafUploadDestinationCell ()
 @property (nonatomic, assign) BOOL checkboxSelected;
 @end
 
-@implementation SeafShareDestCell
+@implementation SeafUploadDestinationCell
 
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier
 {
@@ -59,8 +60,6 @@
     _checkboxView.hidden = YES;
     [self.contentView addSubview:_checkboxView];
 
-    // Vertical metrics from SeafCell.xib: title top 10, subtitle gap ≥4, subtitle bottom 12.
-    // Use equality on the bottom so AutomaticDimension yields a stable row height.
     [NSLayoutConstraint activateConstraints:@[
         [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.layoutMarginsGuide.leadingAnchor constant:8],
         [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],

@@ -96,4 +96,11 @@ enum {
 /// Height of the status bar, or 0 while no window is attached yet.
 + (CGFloat)statusBarHeight;
 
+/// Copies an external (possibly security-scoped / File Provider) file URL into `uploadDir`
+/// using NSFileCoordinator and balanced security-scoped resource access.
++ (nullable NSString *)copyExternalFileURL:(NSURL *)url
+                               toUploadDir:(NSString *)uploadDir
+                              lastModified:(NSDate * _Nullable * _Nullable)outModDate
+                                     error:(NSError * _Nullable * _Nullable)outError;
+
 @end

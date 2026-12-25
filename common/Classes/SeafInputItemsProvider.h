@@ -15,4 +15,7 @@ typedef void(^ItemLoadHandler)(BOOL result);
 
 + (void)loadInputs:(NSExtensionContext *)extensionContext complete:(CompleteBlock)block;
 
+/// Load attachments directly from an array of NSItemProvider instances (used by loadInputs: and unit tests).
++ (void)loadItemProviders:(NSArray<NSItemProvider *> *)itemProviders complete:(CompleteBlock)block;
+
 @end

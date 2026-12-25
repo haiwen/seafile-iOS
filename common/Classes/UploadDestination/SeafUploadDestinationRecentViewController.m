@@ -1,14 +1,12 @@
 //
-//  SeafShareRecentViewController.m
-//  SeafShare
+//  SeafUploadDestinationRecentViewController.m
+//  seafilePro
 //
-//  Recently used directories for share extension.
-//  Reads shared history from SeafRecentDirsStore (App Group).
-//  UI uses SeafShareDestCell with checkbox single-select.
+//  Recently used directories for shared upload destination picker.
 //
 
-#import "SeafShareRecentViewController.h"
-#import "SeafShareDestCell.h"
+#import "SeafUploadDestinationRecentViewController.h"
+#import "SeafUploadDestinationCell.h"
 #import "SeafConnection.h"
 #import "SeafDir.h"
 #import "SeafRecentDirsStore.h"
@@ -18,13 +16,13 @@
 
 static const NSInteger kMaxRecentPaths = 20;
 
-@interface SeafShareRecentViewController ()
+@interface SeafUploadDestinationRecentViewController ()
 
 @property (nonatomic, strong) NSArray<NSDictionary *> *recentItems;
 
 @end
 
-@implementation SeafShareRecentViewController
+@implementation SeafUploadDestinationRecentViewController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -56,9 +54,6 @@ static const NSInteger kMaxRecentPaths = 20;
 
 #pragma mark - Subtitle
 
-/// Subtitle format aligned with Starred:
-/// - repo root (`path == "/"`) → time only (same as SeafStarredRepo)
-/// - folder → `repoName · time` (same as SeafStarredDir)
 - (NSString *)subtitleForRecentItem:(NSDictionary *)item {
     NSString *repoName = [item[@"repoName"] isKindOfClass:[NSString class]] ? item[@"repoName"] : @"";
     NSString *path = [item[@"path"] isKindOfClass:[NSString class]] ? item[@"path"] : @"/";
@@ -84,7 +79,7 @@ static const NSInteger kMaxRecentPaths = 20;
 #pragma mark - UITableViewDataSource
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    SeafShareDestCell *cell = [tableView dequeueReusableCellWithIdentifier:kShareDestCellId forIndexPath:indexPath];
+    SeafUploadDestinationCell *cell = [tableView dequeueReusableCellWithIdentifier:kUploadDestCellId forIndexPath:indexPath];
     if (indexPath.row >= (NSInteger)self.recentItems.count) return cell;
 
     NSDictionary *item = self.recentItems[indexPath.row];
@@ -95,7 +90,6 @@ static const NSInteger kMaxRecentPaths = 20;
     cell.subtitleLabel.text = [self subtitleForRecentItem:item];
     cell.subtitleLabel.textColor = Utils.cellDetailTextTextColor;
 
-    // Resolve icon the same way as the main-app destination recent list / Starred tab.
     SeafDir *dir = [[SeafRecentDirsStore shared] directoryFromRecord:item connection:self.connection];
     cell.iconView.image = dir.icon;
 
@@ -107,7 +101,6 @@ static const NSInteger kMaxRecentPaths = 20;
     BOOL isSelected = (indexPath.row == self.selectedIndex);
     [cell updateCheckboxImageForSelected:isSelected];
 
-    // Keep separator on every row, including the last (rounded card still clips at bottom).
     cell.separatorInset = UIEdgeInsetsMake(0,
                                            SEAF_SEPARATOR_LEFT_INSET - SEAF_CARD_HORIZONTAL_PADDING,
                                            0,
