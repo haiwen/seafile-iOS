@@ -8,14 +8,21 @@
 #import <XCTest/XCTest.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
 #import "../seafile/SeafAnimatedImagePlayer.h"
 
 // Narrow declarations keep this app-hosted test independent of Pod headers.
 @interface SeafPhotoContentViewController : UIViewController
+@property (nonatomic, strong, nullable) id seafFile;
+@property (nonatomic, strong, readonly) UIImageView *imageView;
+@property (nonatomic, assign, readonly) BOOL isDisplayingPlaceholderOrErrorImage;
 @property (nonatomic, strong, nullable) SeafAnimatedImagePlayer *animatedImagePlayer;
+- (void)loadImage;
+- (void)releaseImageMemory;
 - (void)didBecomeCurrentVisiblePage;
 - (void)didResignCurrentVisiblePage;
 - (void)prepareForReuse;
+- (nullable NSString *)resolvedAnimatedImagePathForSeafFile:(id)sFile;
 - (void)configureAnimatedPlayerWithFileURL:(nullable NSURL *)fileURL
                                       data:(nullable NSData *)data
                                   metadata:(SeafAnimatedImageMetadata *)metadata
@@ -24,8 +31,66 @@
 - (void)handleAppWillEnterForeground:(NSNotification *)notification;
 @end
 
+@interface NSObject (AnimatedImageTestModelAPI)
++ (id)sharedObject;
+- (NSString *)documentPath:(NSString *)fileId;
+- (instancetype)initWithUrl:(NSString *)url cacheProvider:(id)cacheProvider;
+- (void)removeAccountQueue:(id)connection;
+- (instancetype)initWithConnection:(id)connection
+                               oid:(nullable NSString *)anId
+                            repoId:(NSString *)aRepoId
+                              name:(NSString *)aName
+                              path:(NSString *)aPath
+                             mtime:(long long)mtime
+                              size:(unsigned long long)size;
+- (void)setOoid:(nullable NSString *)ooid;
+- (nullable NSString *)ooid;
+- (void)setMpath:(nullable NSString *)mpath;
+- (nullable NSString *)mpath;
+@end
+
+static const void *kPendingCompletionsKey = &kPendingCompletionsKey;
+static const void *kMockImageKey = &kMockImageKey;
+
+static BOOL TestFakeSeafFileHasCache(id self, SEL _cmd) {
+    return YES;
+}
+
+static void TestFakeSeafFileGetImageWithCompletion(id self, SEL _cmd, void (^completion)(UIImage * _Nullable image)) {
+    NSMutableArray *pending = objc_getAssociatedObject(self, kPendingCompletionsKey);
+    if (pending) {
+        [pending addObject:[completion copy]];
+        return;
+    }
+    UIImage *mockImage = objc_getAssociatedObject(self, kMockImageKey);
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        if (completion) {
+            completion(mockImage);
+        }
+    });
+}
+
+static Class TestFakeSeafFileClass(void) {
+    static Class fakeClass = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class baseClass = NSClassFromString(@"SeafFile");
+        NSString *name = @"SeafAnimatedImageTestFakeFile";
+        fakeClass = NSClassFromString(name);
+        if (!fakeClass && baseClass) {
+            fakeClass = objc_allocateClassPair(baseClass, name.UTF8String, 0);
+            class_addMethod(fakeClass, @selector(hasCache), (IMP)TestFakeSeafFileHasCache, "B@:");
+            class_addMethod(fakeClass, NSSelectorFromString(@"getImageWithCompletion:"), (IMP)TestFakeSeafFileGetImageWithCompletion, "v@:@?");
+            objc_registerClassPair(fakeClass);
+        }
+    });
+    return fakeClass;
+}
+
 @interface SeafAnimatedImagePlayerTests : XCTestCase
 @property (nonatomic, strong) NSString *tempDir;
+@property (nonatomic, strong) NSMutableArray<NSString *> *cleanupPaths;
+@property (nonatomic, strong) id testConnection;
 @end
 
 @implementation SeafAnimatedImagePlayerTests
@@ -35,14 +100,73 @@
     [SeafAnimatedImagePlayer setAutoPlayEnabledOverride:@(YES)];
     self.tempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
     [[NSFileManager defaultManager] createDirectoryAtPath:self.tempDir withIntermediateDirectories:YES attributes:nil error:nil];
+    self.cleanupPaths = [NSMutableArray array];
+    NSString *url = [NSString stringWithFormat:@"https://%@.example.invalid", NSUUID.UUID.UUIDString];
+    self.testConnection = [[NSClassFromString(@"SeafConnection") alloc] initWithUrl:url cacheProvider:nil];
 }
 
 - (void)tearDown {
     [SeafAnimatedImagePlayer setAutoPlayEnabledOverride:nil];
+    for (NSString *path in self.cleanupPaths) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    }
+    if (self.testConnection) {
+        [[NSClassFromString(@"SeafDataTaskManager") sharedObject] removeAccountQueue:self.testConnection];
+    }
     if (self.tempDir) {
         [[NSFileManager defaultManager] removeItemAtPath:self.tempDir error:nil];
     }
     [super tearDown];
+}
+
+- (id)createFakeSeafFileWithName:(NSString *)name
+                            ooid:(NSString *)ooid
+                            data:(NSData *)data
+                   mockCoverSize:(CGSize)coverSize
+                   deferCallback:(BOOL)deferCallback
+              pendingCompletions:(NSMutableArray * _Nullable * _Nullable)outPending {
+    id storage = [NSClassFromString(@"SeafStorage") sharedObject];
+    NSString *docPath = [storage documentPath:ooid];
+    NSString *parentDir = [docPath stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:parentDir withIntermediateDirectories:YES attributes:nil error:nil];
+    XCTAssertTrue([data writeToFile:docPath atomically:YES]);
+    [self.cleanupPaths addObject:docPath];
+
+    Class fakeClass = TestFakeSeafFileClass();
+    XCTAssertNotNil(fakeClass);
+    id file = [[fakeClass alloc] initWithConnection:self.testConnection
+                                                oid:ooid
+                                             repoId:@"00000000-0000-4000-8000-000000000001"
+                                               name:name
+                                               path:[@"/" stringByAppendingString:name]
+                                              mtime:1700000000
+                                               size:data.length];
+    [file setOoid:ooid];
+
+    UIImage *cover = [UIImage imageWithCGImage:[self createSolidCGImageWithSize:coverSize color:UIColor.blueColor hasAlpha:NO]];
+    objc_setAssociatedObject(file, kMockImageKey, cover, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (deferCallback) {
+        NSMutableArray *pending = [NSMutableArray array];
+        objc_setAssociatedObject(file, kPendingCompletionsKey, pending, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (outPending) {
+            *outPending = pending;
+        }
+    }
+    return file;
+}
+
+- (void)waitForCondition:(BOOL (^)(void))condition timeout:(NSTimeInterval)timeout description:(NSString *)description {
+    XCTestExpectation *exp = [self expectationWithDescription:description];
+    __block BOOL done = NO;
+    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer * _Nonnull t) {
+        if (condition() && !done) {
+            done = YES;
+            [t invalidate];
+            [exp fulfill];
+        }
+    }];
+    [self waitForExpectations:@[exp] timeout:timeout];
+    [timer invalidate];
 }
 
 #pragma mark - Fixture Helpers
@@ -235,7 +359,8 @@
 
 - (void)testPixelBudgetAllowsScreenRecordingAndRejectsOversized {
     XCTAssertTrue([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(1206, 2622)]);
-    XCTAssertTrue([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(4096, 4096)]);
+    XCTAssertTrue([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(2048, 4096)]);
+    XCTAssertFalse([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(4096, 4096)]);
     XCTAssertFalse([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(5000, 5000)]);
     XCTAssertFalse([SeafAnimatedImagePlayer isPixelSizeWithinBudget:CGSizeMake(0, 100)]);
 }
@@ -418,6 +543,184 @@
 
     [vc prepareForReuse];
     XCTAssertNil(vc.animatedImagePlayer);
+}
+
+- (void)testPrepareForReuseWithSameFileReprobesAndResumesPlayback {
+    NSData *gifData = [self createGIFDataWithFrameCount:3 loopCount:0 size:CGSizeMake(32, 32) frameDelay:0.04 hasAlpha:NO];
+    NSString *ooid = [NSString stringWithFormat:@"test-reuse-%@", NSUUID.UUID.UUIDString];
+    id fakeFile = [self createFakeSeafFileWithName:@"reuse.gif"
+                                              ooid:ooid
+                                              data:gifData
+                                     mockCoverSize:CGSizeMake(32, 32)
+                                     deferCallback:NO
+                                pendingCompletions:nil];
+
+    SeafPhotoContentViewController *vc = [[SeafPhotoContentViewController alloc] init];
+    [vc loadViewIfNeeded];
+    vc.seafFile = fakeFile;
+    [vc didBecomeCurrentVisiblePage];
+
+    [self waitForCondition:^BOOL{
+        return vc.animatedImagePlayer != nil && vc.animatedImagePlayer.isPlaying;
+    } timeout:3.0 description:@"initial gif playback starts"];
+
+    // Simulate gallery caching & reusing the VC for the exact same file object
+    [vc didResignCurrentVisiblePage];
+    [vc prepareForReuse];
+    XCTAssertNil(vc.animatedImagePlayer);
+    XCTAssertNotNil(vc.imageView.image);
+
+    vc.seafFile = fakeFile;
+    [vc viewWillAppear:NO];
+    [vc didBecomeCurrentVisiblePage];
+
+    [self waitForCondition:^BOOL{
+        return vc.animatedImagePlayer != nil && vc.animatedImagePlayer.isPlaying;
+    } timeout:3.0 description:@"reused gif page reprobes and resumes"];
+
+    [vc prepareForReuse];
+}
+
+- (void)testStaleFailedLoadImageDoesNotOverwriteNewerSuccessfulLoad {
+    NSData *gifData = [self createGIFDataWithFrameCount:3 loopCount:0 size:CGSizeMake(28, 28) frameDelay:0.04 hasAlpha:NO];
+    NSString *ooid = [NSString stringWithFormat:@"test-stale-fail-%@", NSUUID.UUID.UUIDString];
+    NSMutableArray *pending = nil;
+    id fakeFile = [self createFakeSeafFileWithName:@"stale.gif"
+                                              ooid:ooid
+                                              data:gifData
+                                     mockCoverSize:CGSizeMake(28, 28)
+                                     deferCallback:YES
+                                pendingCompletions:&pending];
+
+    SeafPhotoContentViewController *vc = [[SeafPhotoContentViewController alloc] init];
+    [vc loadViewIfNeeded];
+    vc.seafFile = fakeFile; // triggers loadImage #1
+    [vc loadImage];         // triggers loadImage #2
+    [vc didBecomeCurrentVisiblePage];
+
+    XCTAssertEqual(pending.count, (NSUInteger)2);
+    void (^firstCompletion)(UIImage * _Nullable) = pending[0];
+    void (^secondCompletion)(UIImage * _Nullable) = pending[1];
+    UIImage *cover = objc_getAssociatedObject(fakeFile, kMockImageKey);
+
+    // Older request fails first, newer request succeeds afterwards.
+    firstCompletion(nil);
+    secondCompletion(cover);
+
+    [self waitForCondition:^BOOL{
+        return vc.animatedImagePlayer != nil && vc.animatedImagePlayer.isPlaying;
+    } timeout:3.0 description:@"newer loadImage succeeds and plays gif"];
+
+    XCTAssertNotNil(vc.imageView.image);
+    XCTAssertFalse(vc.isDisplayingPlaceholderOrErrorImage);
+    [vc prepareForReuse];
+}
+
+- (void)testLateLoadCallbackAfterReleaseImageMemoryIsDropped {
+    NSData *gifData = [self createGIFDataWithFrameCount:3 loopCount:0 size:CGSizeMake(28, 28) frameDelay:0.04 hasAlpha:NO];
+    NSString *ooid = [NSString stringWithFormat:@"test-release-%@", NSUUID.UUID.UUIDString];
+    NSMutableArray *pending = nil;
+    id fakeFile = [self createFakeSeafFileWithName:@"release.gif"
+                                              ooid:ooid
+                                              data:gifData
+                                     mockCoverSize:CGSizeMake(28, 28)
+                                     deferCallback:YES
+                                pendingCompletions:&pending];
+
+    SeafPhotoContentViewController *vc = [[SeafPhotoContentViewController alloc] init];
+    [vc loadViewIfNeeded];
+    vc.seafFile = fakeFile;
+    XCTAssertEqual(pending.count, (NSUInteger)1);
+
+    [vc releaseImageMemory];
+    XCTAssertNil(vc.imageView.image);
+
+    void (^lateCompletion)(UIImage * _Nullable) = pending[0];
+    UIImage *cover = objc_getAssociatedObject(fakeFile, kMockImageKey);
+    lateCompletion(cover);
+
+    XCTestExpectation *drainExp = [self expectationWithDescription:@"drain main queue"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [drainExp fulfill];
+    });
+    [self waitForExpectations:@[drainExp] timeout:1.0];
+
+    XCTAssertNil(vc.imageView.image);
+    XCTAssertNil(vc.animatedImagePlayer);
+}
+
+- (void)testAlphaCoverImageIsDownsampledAndReleasedAfterConfigure {
+    NSData *alphaGIF = [self createGIFDataWithFrameCount:3 loopCount:0 size:CGSizeMake(400, 400) frameDelay:0.05 hasAlpha:YES];
+    XCTestExpectation *exp = [self expectationWithDescription:@"probe alpha gif"];
+    __block SeafAnimatedImageMetadata *probedMeta = nil;
+    [SeafAnimatedImagePlayer probeAnimatableWithData:alphaGIF
+                                            fileName:@"alpha.gif"
+                                    coverDisplaySize:CGSizeMake(120, 120)
+                                          completion:^(SeafAnimatedImageMetadata * _Nullable metadata) {
+        probedMeta = metadata;
+        [exp fulfill];
+    }];
+    [self waitForExpectations:@[exp] timeout:5.0];
+
+    XCTAssertNotNil(probedMeta);
+    XCTAssertNotNil(probedMeta.alphaCoverImage);
+    XCTAssertLessThanOrEqual(CGImageGetWidth(probedMeta.alphaCoverImage.CGImage), (size_t)120);
+    XCTAssertLessThanOrEqual(CGImageGetHeight(probedMeta.alphaCoverImage.CGImage), (size_t)120);
+    XCTAssertEqualWithAccuracy(probedMeta.alphaCoverImage.size.width, 120.0, 0.5);
+    XCTAssertEqualWithAccuracy(probedMeta.alphaCoverImage.size.height, 120.0, 0.5);
+
+    SeafPhotoContentViewController *vc = [[SeafPhotoContentViewController alloc] init];
+    [vc loadViewIfNeeded];
+    [vc configureAnimatedPlayerWithFileURL:nil data:alphaGIF metadata:probedMeta coverDisplaySize:CGSizeMake(120, 120)];
+    XCTAssertNotNil(vc.imageView.image);
+    XCTAssertNil(probedMeta.alphaCoverImage);
+    [vc prepareForReuse];
+}
+
+- (void)testViewWillDisappearPausesAndViewWillAppearResumesPlayer {
+    NSData *gifData = [self createGIFDataWithFrameCount:3 loopCount:0 size:CGSizeMake(24, 24) frameDelay:0.03 hasAlpha:NO];
+    SeafAnimatedImageMetadata *meta = [[SeafAnimatedImageMetadata alloc] init];
+    meta.frameCount = 3;
+    meta.loopCount = 0;
+    meta.pixelSize = CGSizeMake(24, 24);
+
+    SeafPhotoContentViewController *vc = [[SeafPhotoContentViewController alloc] init];
+    [vc loadViewIfNeeded];
+    vc.imageView.image = [UIImage imageWithCGImage:[self createSolidCGImageWithSize:CGSizeMake(24, 24) color:UIColor.redColor hasAlpha:NO]];
+    [vc configureAnimatedPlayerWithFileURL:nil data:gifData metadata:meta coverDisplaySize:CGSizeMake(24, 24)];
+    [vc didBecomeCurrentVisiblePage];
+    XCTAssertTrue(vc.animatedImagePlayer.isPlaying);
+
+    [vc viewWillDisappear:NO];
+    XCTAssertFalse(vc.animatedImagePlayer.isPlaying);
+
+    [vc viewWillAppear:NO];
+    XCTAssertTrue(vc.animatedImagePlayer.isPlaying);
+    [vc prepareForReuse];
+}
+
+- (void)testStaleMpathFallsBackToOoidDocumentPath {
+    NSData *gifData = [self createGIFDataWithFrameCount:3 loopCount:0 size:CGSizeMake(24, 24) frameDelay:0.04 hasAlpha:NO];
+    NSString *ooid = [NSString stringWithFormat:@"test-mpath-%@", NSUUID.UUID.UUIDString];
+    id fakeFile = [self createFakeSeafFileWithName:@"fallback.gif"
+                                              ooid:ooid
+                                              data:gifData
+                                     mockCoverSize:CGSizeMake(24, 24)
+                                     deferCallback:NO
+                                pendingCompletions:nil];
+    [fakeFile setMpath:[self.tempDir stringByAppendingPathComponent:@"missing_file.gif"]];
+
+    SeafPhotoContentViewController *vc = [[SeafPhotoContentViewController alloc] init];
+    [vc loadViewIfNeeded];
+    NSString *expectedDocPath = [[NSClassFromString(@"SeafStorage") sharedObject] documentPath:ooid];
+    XCTAssertEqualObjects([vc resolvedAnimatedImagePathForSeafFile:fakeFile], expectedDocPath);
+
+    vc.seafFile = fakeFile;
+    [vc didBecomeCurrentVisiblePage];
+    [self waitForCondition:^BOOL{
+        return vc.animatedImagePlayer != nil && vc.animatedImagePlayer.isPlaying;
+    } timeout:3.0 description:@"falls back to ooid path and plays gif"];
+    [vc prepareForReuse];
 }
 
 @end
