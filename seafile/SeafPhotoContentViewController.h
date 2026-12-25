@@ -188,6 +188,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 #pragma mark - Gallery Visibility Notifications
 
+/// Whether the gallery has designated this page as current, even when covered.
+@property (nonatomic, assign, readonly) BOOL isCurrentVisiblePage;
+
 /// Called by the gallery container when this view controller becomes the
 /// currently visible page. If the page hosts a Motion/Live Photo, a brief
 /// silent auto-preview is started — mirroring iOS Photos' behavior.

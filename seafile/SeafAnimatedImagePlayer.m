@@ -12,7 +12,7 @@
 #import <Accessibility/Accessibility.h>
 
 static const CGFloat kSeafMaxAnimatedDimension = 4096.0;
-static const double kSeafMaxAnimatedPixels = 4096.0 * 4096.0;
+static const double kSeafMaxAnimatedPixels = 8.0 * 1024.0 * 1024.0;
 
 static NSNumber *SeafAnimatedAutoPlayOverride = nil;
 
@@ -21,12 +21,12 @@ static NSNumber *SeafAnimatedAutoPlayOverride = nil;
 
 @interface SeafAnimatedImagePlayer ()
 @property (nonatomic, strong, nullable) NSURL *fileURL;
-@property (nonatomic, strong, nullable) NSData *imageData;
+@property (atomic, strong, nullable) NSData *imageData;
 @property (nonatomic, strong, readwrite) SeafAnimatedImageMetadata *metadata;
 @property (nonatomic, assign) CGSize coverDisplaySize;
-@property (nonatomic, copy, nullable) void (^frameHandler)(UIImage *frame);
+@property (atomic, copy, nullable) void (^frameHandler)(UIImage *frame);
 
-@property (nonatomic, assign, readwrite) BOOL isPlaying;
+@property (atomic, assign, readwrite) BOOL isPlaying;
 @property (nonatomic, assign, readwrite) BOOL hasFinished;
 @property (atomic, assign) BOOL isInvalidated;
 @property (atomic, assign) NSUInteger generation;
@@ -170,10 +170,23 @@ static NSNumber *SeafAnimatedAutoPlayOverride = nil;
 
     UIImage *alphaCoverImage = nil;
     if (hasAlpha) {
-        CGImageRef frame0 = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+        CGFloat maxRawDim = MAX(pixelSize.width, pixelSize.height);
+        CGFloat maxCoverDim = MAX(coverDisplaySize.width, coverDisplaySize.height);
+        CGFloat targetMaxPixel = (maxCoverDim > 0.0) ? MIN(ceil(maxCoverDim), maxRawDim) : maxRawDim;
+        NSDictionary *thumbOptions = @{
+            (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (id)kCGImageSourceThumbnailMaxPixelSize: @(MAX(1.0, targetMaxPixel))
+        };
+        CGImageRef frame0 = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)thumbOptions);
+        UIImageOrientation coverOrientation = UIImageOrientationUp;
+        if (!frame0) {
+            frame0 = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+            coverOrientation = orientation;
+        }
         if (frame0) {
             alphaCoverImage = [self frameImageFromCGImage:frame0
-                                              orientation:orientation
+                                              orientation:coverOrientation
                                          coverDisplaySize:coverDisplaySize];
             CGImageRelease(frame0);
         }
@@ -328,8 +341,9 @@ static NSNumber *SeafAnimatedAutoPlayOverride = nil;
         UIImage *frame = [SeafAnimatedImagePlayer frameImageFromCGImage:image
                                                             orientation:strongSelf.metadata.orientation
                                                        coverDisplaySize:strongSelf.coverDisplaySize];
-        if (frame && strongSelf.frameHandler) {
-            strongSelf.frameHandler(frame);
+        void (^handler)(UIImage *frame) = strongSelf.frameHandler;
+        if (frame && handler) {
+            handler(frame);
         }
 
         if (strongSelf.metadata.loopCount > 0 && index + 1 >= strongSelf.metadata.frameCount) {
@@ -391,6 +405,7 @@ static NSNumber *SeafAnimatedAutoPlayOverride = nil;
     self.isPlaying = NO;
     self.generation++;
     self.frameHandler = nil;
+    self.imageData = nil;
 }
 
 @end
