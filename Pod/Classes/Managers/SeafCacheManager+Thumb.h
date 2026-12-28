@@ -82,6 +82,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)clearThumbDownloadFailedForFile:(SeafFile *)file pixelSize:(int)pixelSize;
 - (void)clearThumbAuthBackoffForAccount:(nullable NSString *)accountIdentifier;
 - (void)clearAllThumbFailureRecords;
+/// Whether this account is currently in a short HTTP 401 backoff window for thumbnails.
+- (BOOL)isThumbAuthBackedOffForFile:(SeafFile *)file;
 /// Whether a thumbnail download should be skipped now (permanent / retry cap reached / within backoff).
 - (BOOL)shouldSkipThumbDownloadForFile:(SeafFile *)file;
 - (BOOL)shouldSkipThumbDownloadForFile:(SeafFile *)file pixelSize:(int)pixelSize;

@@ -43,6 +43,8 @@
 
 @implementation SeafCacheManager
 
+@synthesize thumbCacheClearGeneration = _thumbCacheClearGeneration;
+
 + (SeafCacheManager *)sharedManager {
     static SeafCacheManager *object = nil;
     static dispatch_once_t onceToken;
@@ -88,6 +90,12 @@
                                                    object:nil];
     }
     return self;
+}
+
+- (NSUInteger)thumbCacheClearGeneration {
+    @synchronized (self) {
+        return _thumbCacheClearGeneration;
+    }
 }
 
 - (void)clearThumbMemoryAndFailureCaches {

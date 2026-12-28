@@ -97,6 +97,9 @@
 		A618251A5F4E493EB2CB8CF0 /* ActivityPreviewTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A618251A5F4E493EB2CB8CF1 /* ActivityPreviewTests.m */; };
 		53EC99E80C4D4ABFAD7CDE54 /* DirectoryPathTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 53EC99E80C4D4ABFAD7CDE55 /* DirectoryPathTests.m */; };
 		7A1B2C3D4E5F60718293A401 /* GridThumbnailQualityTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 7A1B2C3D4E5F60718293A402 /* GridThumbnailQualityTests.m */; };
+		7B2C3D4E5F60718293A40003 /* UIImageView+SeafThumb.m in Sources */ = {isa = PBXBuildFile; fileRef = 7B2C3D4E5F60718293A40002 /* UIImageView+SeafThumb.m */; };
+		7B2C3D4E5F60718293A40004 /* UIImageView+SeafThumb.m in Sources */ = {isa = PBXBuildFile; fileRef = 7B2C3D4E5F60718293A40002 /* UIImageView+SeafThumb.m */; };
+		7B2C3D4E5F60718293A40005 /* UIImageView+SeafThumb.m in Sources */ = {isa = PBXBuildFile; fileRef = 7B2C3D4E5F60718293A40002 /* UIImageView+SeafThumb.m */; };
 		354F4948B74F4834AC2336B4 /* PhotoBackupTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 354F4948B74F4834AC2336B5 /* PhotoBackupTests.m */; };
 		A618251A5F4E493EB2CB8CF2 /* ActivityPopoverTests.m in Sources */ = {isa = PBXBuildFile; fileRef = A618251A5F4E493EB2CB8CF3 /* ActivityPopoverTests.m */; };
 		F01DE5A0C0FFEE0000000001 /* FolderSortTests.m in Sources */ = {isa = PBXBuildFile; fileRef = F01DE5A0C0FFEE0000000002 /* FolderSortTests.m */; };
@@ -1111,6 +1114,8 @@
 		58AC97D71FC391A100A7518C /* Settings.bundle */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.plug-in"; name = Settings.bundle; path = common/Resources/Settings.bundle; sourceTree = "<group>"; };
 		58D40A601E9AF72200A68BEF /* UIViewController+Extend.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = "UIViewController+Extend.m"; path = "common/Classes/UIViewController+Extend.m"; sourceTree = "<group>"; };
 		58D40A611E9AF72200A68BEF /* UIViewController+Extend.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = "UIViewController+Extend.h"; path = "common/Classes/UIViewController+Extend.h"; sourceTree = "<group>"; };
+		7B2C3D4E5F60718293A40001 /* UIImageView+SeafThumb.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; name = "UIImageView+SeafThumb.h"; path = "common/Classes/UIImageView+SeafThumb.h"; sourceTree = "<group>"; };
+		7B2C3D4E5F60718293A40002 /* UIImageView+SeafThumb.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = "UIImageView+SeafThumb.m"; path = "common/Classes/UIImageView+SeafThumb.m"; sourceTree = "<group>"; };
 		58D40A621E9AF72200A68BEF /* SeafGlobal.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = SeafGlobal.m; path = common/Classes/SeafGlobal.m; sourceTree = "<group>"; };
 		58D40A631E9AF72200A68BEF /* SeafGlobal.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = SeafGlobal.h; path = common/Classes/SeafGlobal.h; sourceTree = "<group>"; };
 		58D40A641E9AF72200A68BEF /* SeafDbCacheProvider.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = SeafDbCacheProvider.m; path = common/Classes/SeafDbCacheProvider.m; sourceTree = "<group>"; };
@@ -1881,6 +1886,8 @@
 				58D40A7C1E9AF86D00A68BEF /* SeafData.m */,
 				58D40A611E9AF72200A68BEF /* UIViewController+Extend.h */,
 				58D40A601E9AF72200A68BEF /* UIViewController+Extend.m */,
+				7B2C3D4E5F60718293A40001 /* UIImageView+SeafThumb.h */,
+				7B2C3D4E5F60718293A40002 /* UIImageView+SeafThumb.m */,
 				58D40A631E9AF72200A68BEF /* SeafGlobal.h */,
 				58D40A621E9AF72200A68BEF /* SeafGlobal.m */,
 				58D40A651E9AF72200A68BEF /* SeafDbCacheProvider.h */,
@@ -3652,6 +3659,7 @@
 				BA38EEED2DD1F0E900EF10E2 /* SeafPhotoInfoView.m in Sources */,
 				5757DCCD1AEBCF1600BC0426 /* SeafShibbolethViewController.m in Sources */,
 				58D40A681E9AF72200A68BEF /* UIViewController+Extend.m in Sources */,
+				7B2C3D4E5F60718293A40003 /* UIImageView+SeafThumb.m in Sources */,
 				BAC68DAA2FC540CB0019D16F /* SeafTabBarStyler.m in Sources */,
 				2333431DCBE011BE3B7B58C1 /* SeafTabBarController.m in Sources */,
 				2333431DCBE011BE3B7B58C2 /* SeafNavigationController.m in Sources */,
@@ -3735,6 +3743,7 @@
 				58D40A7B1E9AF85100A68BEF /* seafile.xcdatamodeld in Sources */,
 				BA057DC62E1E60110030C743 /* SeafNavLeftItem.m in Sources */,
 				58D40A751E9AF83200A68BEF /* UIViewController+Extend.m in Sources */,
+				7B2C3D4E5F60718293A40004 /* UIImageView+SeafThumb.m in Sources */,
 				58D40A761E9AF83200A68BEF /* SeafGlobal.m in Sources */,
 				BACC56592E1D221800E1014F /* SeafCell.m in Sources */,
 				BA83DEB62DB560520073EAA8 /* SeafNavigationBarStyler.m in Sources */,
@@ -3809,6 +3818,7 @@
 				F5C64905210A259A00842687 /* SeafGlobal.m in Sources */,
 				BA057DC72E1E60110030C743 /* SeafNavLeftItem.m in Sources */,
 				F5C64906210A25DB00842687 /* UIViewController+Extend.m in Sources */,
+				7B2C3D4E5F60718293A40005 /* UIImageView+SeafThumb.m in Sources */,
 				F5B2090B2169994000762342 /* SeafInputItemsProvider.m in Sources */,
 				BA8DC95C2D9A6A030027EC46 /* SeafLoadingView.m in Sources */,
 				F55A4AE4213A9E5A00AAF3DF /* ShareViewController.m in Sources */,

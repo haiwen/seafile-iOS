@@ -55,7 +55,7 @@ static NSString *SeafSha256Hex16(NSString *input) {
     return hex;
 }
 
-// Negative cache for failed thumbnail downloads (keyed by repo+path+oid+mtime+size).
+// Negative cache for failed thumbnail downloads (keyed by account+repo+path+oid+mtime+size).
 // Prevents infinite re-enqueue when the server keeps failing and the UI refreshes.
 static NSCache<NSString *, SeafThumbFailRecord *> *SeafThumbFailRecords(void) {
     static NSCache<NSString *, SeafThumbFailRecord *> *records;
@@ -83,7 +83,8 @@ static NSString *SeafThumbAuthBackoffKey(NSString *accountId, NSUInteger authGen
 
 static NSString *SeafThumbFailKeyForFile(SeafFile *file, int pixelSize) {
     NSString *oid = file.oid.length ? file.oid : @"noid";
-    return [NSString stringWithFormat:@"%@|%@|%@|%lld|%d",
+    return [NSString stringWithFormat:@"%@|%@|%@|%@|%lld|%d",
+            file.connection.accountIdentifier ?: @"",
             file.repoId ?: @"",
             file.path ?: @"",
             oid,
@@ -214,9 +215,11 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
     if (!file) return;
     NSString *key = SeafThumbFailKeyForFile(file, pixelSize);
     NSCache<NSString *, SeafThumbFailRecord *> *records = SeafThumbFailRecords();
-    SeafThumbFailRecord *record = [records objectForKey:key] ?: [SeafThumbFailRecord new];
-    record.permanent = YES;
-    [records setObject:record forKey:key];
+    @synchronized (records) {
+        SeafThumbFailRecord *record = [records objectForKey:key] ?: [SeafThumbFailRecord new];
+        record.permanent = YES;
+        [records setObject:record forKey:key];
+    }
 }
 
 - (void)markThumbDownloadTransientlyFailedForFile:(SeafFile *)file
@@ -229,12 +232,14 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
     if (!file) return;
     NSString *key = SeafThumbFailKeyForFile(file, pixelSize);
     NSCache<NSString *, SeafThumbFailRecord *> *records = SeafThumbFailRecords();
-    SeafThumbFailRecord *record = [records objectForKey:key] ?: [SeafThumbFailRecord new];
-    record.serverFailures += 1;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    record.lastFailure = now;
-    record.retryNotBefore = now + kSeafThumbRetryBackoff;
-    [records setObject:record forKey:key];
+    @synchronized (records) {
+        SeafThumbFailRecord *record = [records objectForKey:key] ?: [SeafThumbFailRecord new];
+        record.serverFailures += 1;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        record.lastFailure = now;
+        record.retryNotBefore = now + kSeafThumbRetryBackoff;
+        [records setObject:record forKey:key];
+    }
 }
 
 - (void)markThumbDownloadBusyForFile:(SeafFile *)file
@@ -247,14 +252,16 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
     if (!file) return 0;
     NSString *key = SeafThumbFailKeyForFile(file, pixelSize);
     NSCache<NSString *, SeafThumbFailRecord *> *records = SeafThumbFailRecords();
-    SeafThumbFailRecord *record = [records objectForKey:key] ?: [SeafThumbFailRecord new];
-    record.busyFailures += 1;
-    NSTimeInterval wait = retryAfter > kSeafThumbRetryBackoff ? MIN(retryAfter, kSeafThumbMaxRetryAfter) : kSeafThumbRetryBackoff;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    record.lastFailure = now;
-    record.retryNotBefore = now + wait;
-    [records setObject:record forKey:key];
-    return record.busyFailures;
+    @synchronized (records) {
+        SeafThumbFailRecord *record = [records objectForKey:key] ?: [SeafThumbFailRecord new];
+        record.busyFailures += 1;
+        NSTimeInterval wait = retryAfter > kSeafThumbRetryBackoff ? MIN(retryAfter, kSeafThumbMaxRetryAfter) : kSeafThumbRetryBackoff;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        record.lastFailure = now;
+        record.retryNotBefore = now + wait;
+        [records setObject:record forKey:key];
+        return record.busyFailures;
+    }
 }
 
 - (void)markThumbDownloadForbiddenForFile:(SeafFile *)file pixelSize:(int)pixelSize
@@ -262,12 +269,14 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
     if (!file) return;
     NSString *key = SeafThumbFailKeyForFile(file, pixelSize);
     NSCache<NSString *, SeafThumbFailRecord *> *records = SeafThumbFailRecords();
-    SeafThumbFailRecord *record = [records objectForKey:key] ?: [SeafThumbFailRecord new];
-    // Non-permanent short backoff so recovered permissions allow retry.
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    record.lastFailure = now;
-    record.retryNotBefore = now + kSeafThumbForbiddenBackoff;
-    [records setObject:record forKey:key];
+    @synchronized (records) {
+        SeafThumbFailRecord *record = [records objectForKey:key] ?: [SeafThumbFailRecord new];
+        // Non-permanent short backoff so recovered permissions allow retry.
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        record.lastFailure = now;
+        record.retryNotBefore = now + kSeafThumbForbiddenBackoff;
+        [records setObject:record forKey:key];
+    }
 }
 
 - (void)markThumbDownloadUnauthorizedForConnection:(SeafConnection *)connection authGeneration:(NSUInteger)authGeneration
@@ -289,7 +298,10 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
 {
     if (!file) return;
     NSString *key = SeafThumbFailKeyForFile(file, pixelSize);
-    [SeafThumbFailRecords() removeObjectForKey:key];
+    NSCache<NSString *, SeafThumbFailRecord *> *records = SeafThumbFailRecords();
+    @synchronized (records) {
+        [records removeObjectForKey:key];
+    }
 }
 
 - (void)clearThumbAuthBackoffForAccount:(NSString *)accountIdentifier
@@ -312,7 +324,10 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
 
 - (void)clearAllThumbFailureRecords
 {
-    [SeafThumbFailRecords() removeAllObjects];
+    NSCache<NSString *, SeafThumbFailRecord *> *records = SeafThumbFailRecords();
+    @synchronized (records) {
+        [records removeAllObjects];
+    }
     NSMutableDictionary<NSString *, NSNumber *> *map = SeafThumbAuthBackoffs();
     @synchronized (map) {
         [map removeAllObjects];
@@ -346,22 +361,28 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
     if (!file) return NO;
     if ([self isThumbAuthBackedOffForFile:file]) return YES;
     NSString *key = SeafThumbFailKeyForFile(file, pixelSize);
-    SeafThumbFailRecord *record = [SeafThumbFailRecords() objectForKey:key];
-    if (!record) return NO;
-    if (record.permanent) return YES;                                    // never retry this version/size
-    if (record.serverFailures >= kSeafThumbMaxServerFailures) return YES; // gave up after repeated counted failures
-    if (record.busyFailures >= kSeafThumbMaxBusyRetries) return YES;      // capped busy retries
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    NSTimeInterval notBefore = record.retryNotBefore > 0 ? record.retryNotBefore : (record.lastFailure + kSeafThumbRetryBackoff);
-    return now < notBefore;                                               // within backoff window: skip for now
+    NSCache<NSString *, SeafThumbFailRecord *> *records = SeafThumbFailRecords();
+    @synchronized (records) {
+        SeafThumbFailRecord *record = [records objectForKey:key];
+        if (!record) return NO;
+        if (record.permanent) return YES;                                    // never retry this version/size
+        if (record.serverFailures >= kSeafThumbMaxServerFailures) return YES; // gave up after repeated counted failures
+        if (record.busyFailures >= kSeafThumbMaxBusyRetries) return YES;      // capped busy retries
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        NSTimeInterval notBefore = record.retryNotBefore > 0 ? record.retryNotBefore : (record.lastFailure + kSeafThumbRetryBackoff);
+        return now < notBefore;                                               // within backoff window: skip for now
+    }
 }
 
 - (NSInteger)busyFailureCountForFile:(SeafFile *)file pixelSize:(int)pixelSize
 {
     if (!file) return 0;
     NSString *key = SeafThumbFailKeyForFile(file, pixelSize);
-    SeafThumbFailRecord *record = [SeafThumbFailRecords() objectForKey:key];
-    return record ? record.busyFailures : 0;
+    NSCache<NSString *, SeafThumbFailRecord *> *records = SeafThumbFailRecords();
+    @synchronized (records) {
+        SeafThumbFailRecord *record = [records objectForKey:key];
+        return record ? record.busyFailures : 0;
+    }
 }
 
 - (BOOL)canFetchRemoteThumbForFile:(SeafFile *)file pixelSize:(int)pixelSize
