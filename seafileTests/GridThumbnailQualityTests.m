@@ -15,6 +15,7 @@
 - (id)sessionMgr;
 - (id)thumbSessionMgr;
 - (NSURLSession *)session;
+- (dispatch_queue_t)completionQueue;
 - (NSUInteger)authGeneration;
 - (NSString *)token;
 - (NSString *)accountIdentifier;
@@ -36,6 +37,7 @@
 - (UIImage *)thumbForFile:(id)file;
 - (UIImage *)memoryThumbForFile:(id)file preferredSize:(int)preferredSize resolvedSize:(int *)outResolvedSize;
 - (void)markThumbDownloadPermanentlyFailedForFile:(id)file pixelSize:(int)pixelSize;
+- (void)markThumbDownloadTransientlyFailedForFile:(id)file pixelSize:(int)pixelSize;
 - (NSInteger)markThumbDownloadBusyForFile:(id)file pixelSize:(int)pixelSize retryAfter:(NSTimeInterval)retryAfter;
 - (void)markThumbDownloadForbiddenForFile:(id)file pixelSize:(int)pixelSize;
 - (void)markThumbDownloadUnauthorizedForConnection:(id)connection authGeneration:(NSUInteger)authGeneration;
@@ -52,6 +54,19 @@
                    priority:(NSInteger)priority
                  completion:(void (^)(BOOL success, UIImage *image, int pixelSize, BOOL fallbackEligible))completion;
 - (void)cancelThumbSubscription:(id)token;
+- (void)drainOriginThumbScheduler;
+
+- (instancetype)initWithPath:(NSString *)path;
+- (void)finishUpload:(BOOL)result oid:(NSString *)oid error:(NSError *)error;
+- (void)seaf_setThumbForFile:(id)file
+                  targetSize:(int)pixelSize
+                 placeholder:(UIImage *)placeholder
+                   completed:(void (^)(UIImage *image, int resolvedSize))completed;
+- (int)seaf_displayedThumbPixelSize;
+- (void)seaf_cancelThumbLoad;
+- (void)configureWithFile:(id)file;
+- (int)displayedThumbPixelSize;
+- (void)thumbnailDownload:(id)file complete:(BOOL)success;
 
 - (NSString *)documentPath:(NSString *)oid;
 - (NSString *)thumbsDir;
@@ -59,6 +74,38 @@
 - (void)setGridModeEnabled:(BOOL)enabled;
 - (BOOL)tableNeedsReload;
 - (BOOL)collectionNeedsReload;
+@end
+
+@interface SeafCacheManager : NSObject
+@end
+
+@interface SeafTimedThumbCache : SeafCacheManager
+@property (nonatomic) NSTimeInterval now;
+@end
+@implementation SeafTimedThumbCache
+- (NSTimeInterval)thumbFailureTime { return self.now; }
+@end
+
+typedef void (^GridThumbApplyBlock)(UIImage *image, int size, NSInteger style, BOOL animated);
+
+@interface UIImageView (GridThumbQualityTestAPI)
+- (void)seaf_setThumbForFile:(id)file targetSize:(int)pixelSize placeholder:(UIImage *)placeholder
+          progressiveUpgrade:(BOOL)progressiveUpgrade allowsFallback:(BOOL)allowsFallback
+                  applyBlock:(GridThumbApplyBlock)applyBlock completed:(void (^)(UIImage *, int))completed;
+@end
+
+// Exercise the real cache lookup, stopping at the network subscription boundary.
+@interface SeafThumbRequestSpy : UIImageView
+@property (nonatomic) int requestedSize;
+@end
+@implementation SeafThumbRequestSpy
+- (void)seaf_subscribeThumbForFile:(id)file pixelSize:(int)pixelSize placeholder:(UIImage *)placeholder
+                    loadGeneration:(NSUInteger)loadGen progressiveUpgrade:(BOOL)progressiveUpgrade
+                    allowsFallback:(BOOL)allowsFallback applyBlock:(GridThumbApplyBlock)applyBlock
+                         completed:(void (^)(UIImage *, int))completed {
+    self.requestedSize = pixelSize;
+    if (completed) completed(nil, 0);
+}
 @end
 
 @interface SeafAlwaysReachableStub : NSObject
@@ -79,8 +126,12 @@
 
 @interface SeafMockReloadCollectionView : UICollectionView
 @property (nonatomic, assign) NSInteger reloadCount;
+@property (nonatomic, strong) UICollectionViewCell *visibleCell;
 @end
 @implementation SeafMockReloadCollectionView
+- (UICollectionViewCell *)cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    return self.visibleCell ?: [super cellForItemAtIndexPath:indexPath];
+}
 - (void)reloadData {
     self.reloadCount += 1;
 }
@@ -89,10 +140,11 @@
 @interface SeafEncryptedRepoStub : NSObject
 @property (nonatomic, copy) NSString *repoId;
 @property (nonatomic, assign) BOOL encrypted;
+@property (nonatomic, assign) BOOL locked;
 - (BOOL)passwordRequired;
 @end
 @implementation SeafEncryptedRepoStub
-- (BOOL)passwordRequired { return NO; }
+- (BOOL)passwordRequired { return self.locked; }
 @end
 
 @interface GridThumbnailQualityTests : XCTestCase
@@ -163,6 +215,9 @@ static UIImage *MakeTestImage(CGSize size) {
     XCTAssertNotEqual(regular, thumb);
     NSURLSession *thumbSession = [thumb valueForKey:@"session"];
     XCTAssertEqual(thumbSession.configuration.HTTPMaximumConnectionsPerHost, 4);
+    dispatch_queue_t completionQueue = [thumb completionQueue];
+    XCTAssertNotNil(completionQueue);
+    XCTAssertNotEqual(completionQueue, dispatch_get_main_queue());
 
     id photo = [self makeFileNamed:@"sample.JPG" oid:@"oid-url-1" path:@"/Photos/sample.JPG"];
     NSMutableDictionary *settings = [self.connection valueForKey:@"settings"];
@@ -256,6 +311,77 @@ static UIImage *MakeTestImage(CGSize size) {
     XCTAssertEqual([self.cache markThumbDownloadBusyForFile:photo pixelSize:512 retryAfter:5], 2);
     XCTAssertEqual([self.cache busyFailureCountForFile:photo pixelSize:512], 2);
     XCTAssertTrue([self.cache shouldSkipThumbDownloadForFile:photo pixelSize:512]);
+}
+
+- (int)requestedGridSizeForFile:(id)file allowsFallback:(BOOL)allowsFallback {
+    SeafThumbRequestSpy *view = [SeafThumbRequestSpy new];
+    XCTestExpectation *finished = [self expectationWithDescription:@"grid thumbnail lookup"];
+    [view seaf_setThumbForFile:file targetSize:512 placeholder:nil progressiveUpgrade:YES
+               allowsFallback:allowsFallback applyBlock:nil completed:^(UIImage *image, int size) {
+        [finished fulfill];
+    }];
+    [self waitForExpectations:@[finished] timeout:3.0];
+    return view.requestedSize;
+}
+
+- (void)testSkippedHighResRequestFallsBackOnlyWhenNeededAndAllowed {
+    id photo = [self makeFileNamed:@"fallback.jpg" oid:NSUUID.UUID.UUIDString path:@"/fallback.jpg"];
+    [self.cache markThumbDownloadTransientlyFailedForFile:photo pixelSize:512];
+    XCTAssertEqual([self requestedGridSizeForFile:photo allowsFallback:YES], 256);
+    XCTAssertEqual([self requestedGridSizeForFile:photo allowsFallback:NO], 0);
+
+    [self.cache markThumbDownloadForbiddenForFile:photo pixelSize:256];
+    XCTAssertEqual([self requestedGridSizeForFile:photo allowsFallback:YES], 0);
+
+    [self.cache clearThumbMemoryAndFailureCaches];
+    [self.cache markThumbDownloadPermanentlyFailedForFile:photo pixelSize:512];
+    [self.cache saveThumbToCache:MakeTestImage(CGSizeMake(256, 192))
+                            key:[self.cache thumbCachePathForFile:photo pixelSize:256]];
+    XCTAssertEqual([self requestedGridSizeForFile:photo allowsFallback:YES], 0);
+}
+
+- (void)testBusyBackoffExpiresAndStartsANewRoundAtBothSizes {
+    SeafTimedThumbCache *cache = [SeafTimedThumbCache new];
+    id photo = [self makeFileNamed:@"busy.jpg" oid:NSUUID.UUID.UUIDString path:@"/busy.jpg"];
+    for (NSNumber *size in @[@256, @512]) {
+        int px = size.intValue;
+        cache.now = 100;
+        XCTAssertEqual([cache markThumbDownloadBusyForFile:photo pixelSize:px retryAfter:0], 1);
+        cache.now += 5;
+        XCTAssertFalse([cache shouldSkipThumbDownloadForFile:photo pixelSize:px]);
+        XCTAssertEqual([cache markThumbDownloadBusyForFile:photo pixelSize:px retryAfter:20], 2);
+        cache.now += 19;
+        XCTAssertTrue([cache shouldSkipThumbDownloadForFile:photo pixelSize:px]);
+        cache.now += 1;
+        XCTAssertFalse([cache shouldSkipThumbDownloadForFile:photo pixelSize:px]);
+        XCTAssertEqual([cache markThumbDownloadBusyForFile:photo pixelSize:px retryAfter:0], 1);
+    }
+}
+
+- (void)testEncryptedGIFUpgradesVisibleGridCellWhenLocalThumbArrives {
+    SeafEncryptedRepoStub *repo = [SeafEncryptedRepoStub new];
+    repo.repoId = @"repo-grid-test";
+    repo.encrypted = YES;
+    [[self.connection valueForKey:@"rootFolder"] setValue:@[repo] forKey:@"items"];
+    id gif = [self makeFileNamed:@"local.gif" oid:NSUUID.UUID.UUIDString path:@"/local.gif"];
+    [self.cache saveThumbToCache:MakeTestImage(CGSizeMake(256, 192))
+                            key:[self.cache thumbCachePathForFile:gif pixelSize:256]];
+
+    SeafMockReloadCollectionView *grid = [[SeafMockReloadCollectionView alloc]
+        initWithFrame:CGRectZero collectionViewLayout:[UICollectionViewFlowLayout new]];
+    grid.visibleCell = [[NSClassFromString(@"SeafGridCell") alloc] initWithFrame:CGRectMake(0, 0, 140, 180)];
+    UIViewController *vc = [NSClassFromString(@"SeafFileViewController") new];
+    [vc setValue:grid forKey:@"collectionView"];
+    [vc setValue:@YES forKey:@"gridModeEnabled"];
+    [vc setValue:@[gif] forKey:@"allItems"];
+    [grid.visibleCell configureWithFile:gif];
+    XCTAssertEqual([grid.visibleCell displayedThumbPixelSize], 256);
+
+    [self.cache saveThumbToCache:MakeTestImage(CGSizeMake(512, 384))
+                            key:[self.cache thumbCachePathForFile:gif pixelSize:512]];
+    [vc thumbnailDownload:gif complete:YES];
+    XCTAssertEqual([grid.visibleCell displayedThumbPixelSize], 512);
+    XCTAssertEqual(grid.reloadCount, 0);
 }
 
 - (void)testPerOriginSchedulerHeadOfLineSkipAndSubscriptionIsolation {
@@ -409,6 +535,254 @@ static UIImage *MakeTestImage(CGSize size) {
     XCTAssertEqual(mockTable.reloadCount, 0);
     XCTAssertTrue([vc tableNeedsReload]);
     XCTAssertFalse([vc collectionNeedsReload]);
+}
+
+- (void)testEncryptedThumbBlockedBeforeCacheReadAndInCallbacks {
+    UIImage *placeholder = MakeTestImage(CGSizeMake(32, 32));
+    UIImage *secretThumb = MakeTestImage(CGSizeMake(512, 384));
+    NSData *pngData = UIImagePNGRepresentation(secretThumb);
+    XCTAssertNotNil(pngData);
+
+    NSString *encOid = [NSString stringWithFormat:@"oid-enc-gate-%@", NSUUID.UUID.UUIDString];
+    id encFile = [self makeFileNamed:@"secret.png" oid:encOid path:@"/secret.png"];
+    NSString *thumbPath = [self.cache thumbCachePathForFile:encFile pixelSize:512];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[thumbPath stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    XCTAssertTrue([pngData writeToFile:thumbPath atomically:YES]);
+    [self.createdPaths addObject:thumbPath];
+    [self.cache saveThumbToCache:secretThumb key:thumbPath];
+
+    SeafEncryptedRepoStub *repo = [SeafEncryptedRepoStub new];
+    repo.repoId = @"repo-grid-test";
+    repo.encrypted = YES;
+    repo.locked = YES;
+    id rootFolder = [self.connection valueForKey:@"rootFolder"];
+    [rootFolder setValue:@[repo] forKey:@"items"];
+
+    // 1) Locked repo must not read cached memory thumb.
+    UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)];
+    [iv seaf_setThumbForFile:encFile targetSize:256 placeholder:placeholder completed:nil];
+    XCTAssertEqual(iv.image, placeholder);
+    XCTAssertEqual([iv seaf_displayedThumbPixelSize], 0);
+
+    // 2) Locking repo while disk read is queued must prevent async UI update.
+    [self.cache clearThumbMemoryAndFailureCaches];
+    repo.locked = NO;
+    NSOperationQueue *warmQueue = [self.cache valueForKey:@"thumbWarmQueue"];
+    BOOL wasSuspended = warmQueue.isSuspended;
+    XCTestExpectation *cbExp = [self expectationWithDescription:@"disk callback after mid-flight lock"];
+    __block UIImage *callbackImage = nil;
+    __block int callbackSize = -1;
+    @try {
+        [warmQueue setSuspended:YES];
+        [iv seaf_setThumbForFile:encFile targetSize:256 placeholder:placeholder completed:^(UIImage *image, int resolvedSize) {
+            callbackImage = image;
+            callbackSize = resolvedSize;
+            [cbExp fulfill];
+        }];
+        repo.locked = YES;
+        [warmQueue setSuspended:wasSuspended];
+        [self waitForExpectations:@[cbExp] timeout:5.0];
+    } @finally {
+        [warmQueue setSuspended:wasSuspended];
+    }
+    XCTAssertEqual(callbackImage, placeholder);
+    XCTAssertEqual(callbackSize, 0);
+    XCTAssertEqual(iv.image, placeholder);
+    XCTAssertEqual([iv seaf_displayedThumbPixelSize], 0);
+}
+
+- (void)testAutoSyncAndManualUploadSeed512pxBeforeCleanup {
+    UIImage *sourceImg = MakeTestImage(CGSizeMake(1200, 900));
+    NSData *pngData = UIImagePNGRepresentation(sourceImg);
+    XCTAssertNotNil(pngData);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"seaf-upload-seed-%@", NSUUID.UUID.UUIDString]];
+    [fm createDirectoryAtPath:tempDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [self.createdPaths addObject:tempDir];
+
+    id dir = [[NSClassFromString(@"SeafDir") alloc] initWithConnection:self.connection
+                                                                   oid:@"dir-upload"
+                                                                repoId:@"repo-grid-test"
+                                                                  perm:@"rw"
+                                                                  name:@"Photos"
+                                                                  path:@"/Photos"
+                                                                 mtime:1700000000];
+
+    // 1) Auto-sync upload: cleanup removes lpath immediately, yet `{oid}-512px` is still seeded.
+    NSString *autoLpath = [tempDir stringByAppendingPathComponent:@"auto.png"];
+    XCTAssertTrue([pngData writeToFile:autoLpath atomically:YES]);
+    NSString *autoOid = [NSString stringWithFormat:@"oid-auto-%@", NSUUID.UUID.UUIDString];
+    id autoFile = [self makeFileNamed:@"auto.png" oid:autoOid path:@"/Photos/auto.png"];
+    NSString *autoThumbPath = [self.cache thumbCachePathForFile:autoFile pixelSize:512];
+    [self.createdPaths addObject:autoThumbPath];
+
+    id autoUpload = [[NSClassFromString(@"SeafUploadFile") alloc] initWithPath:autoLpath];
+    id autoModel = [autoUpload valueForKey:@"model"];
+    [autoModel setValue:@YES forKey:@"uploading"];
+    [autoModel setValue:@YES forKey:@"uploadFileAutoSync"];
+    [autoUpload setValue:dir forKey:@"udir"];
+    [autoUpload finishUpload:YES oid:autoOid error:nil];
+
+    XCTAssertFalse([fm fileExistsAtPath:autoLpath]);
+    NSPredicate *autoExists = [NSPredicate predicateWithBlock:^BOOL(id obj, NSDictionary *bindings) {
+        return [fm fileExistsAtPath:autoThumbPath];
+    }];
+    XCTestExpectation *autoExp = [self expectationForPredicate:autoExists evaluatedWithObject:self handler:nil];
+    [self waitForExpectations:@[autoExp] timeout:5.0];
+    UIImage *autoThumb = [UIImage imageWithContentsOfFile:autoThumbPath];
+    XCTAssertNotNil(autoThumb);
+    XCTAssertEqual(CGImageGetWidth(autoThumb.CGImage), 512u);
+    XCTAssertEqual(CGImageGetHeight(autoThumb.CGImage), 384u);
+
+    // 2) Manual upload: links lpath -> documentPath:oid and seeds `{oid}-512px` from docPath.
+    NSString *manualLpath = [tempDir stringByAppendingPathComponent:@"manual.png"];
+    XCTAssertTrue([pngData writeToFile:manualLpath atomically:YES]);
+    NSString *manualOid = [NSString stringWithFormat:@"oid-manual-%@", NSUUID.UUID.UUIDString];
+    NSString *docPath = [[NSClassFromString(@"SeafStorage") sharedObject] documentPath:manualOid];
+    [fm createDirectoryAtPath:[docPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    [self.createdPaths addObject:docPath];
+    id manualFile = [self makeFileNamed:@"manual.png" oid:manualOid path:@"/Photos/manual.png"];
+    NSString *manualThumbPath = [self.cache thumbCachePathForFile:manualFile pixelSize:512];
+    [self.createdPaths addObject:manualThumbPath];
+
+    id manualUpload = [[NSClassFromString(@"SeafUploadFile") alloc] initWithPath:manualLpath];
+    id manualModel = [manualUpload valueForKey:@"model"];
+    [manualModel setValue:@YES forKey:@"uploading"];
+    [manualModel setValue:@NO forKey:@"uploadFileAutoSync"];
+    [manualUpload setValue:dir forKey:@"udir"];
+    [manualUpload finishUpload:YES oid:manualOid error:nil];
+
+    XCTAssertTrue([fm fileExistsAtPath:docPath]);
+    NSPredicate *manualExists = [NSPredicate predicateWithBlock:^BOOL(id obj, NSDictionary *bindings) {
+        return [fm fileExistsAtPath:manualThumbPath];
+    }];
+    XCTestExpectation *manualExp = [self expectationForPredicate:manualExists evaluatedWithObject:self handler:nil];
+    [self waitForExpectations:@[manualExp] timeout:5.0];
+    UIImage *manualThumb = [UIImage imageWithContentsOfFile:manualThumbPath];
+    XCTAssertNotNil(manualThumb);
+    XCTAssertEqual(CGImageGetWidth(manualThumb.CGImage), 512u);
+    XCTAssertEqual(CGImageGetHeight(manualThumb.CGImage), 384u);
+}
+
+- (void)testWaitingEntriesEvictedOnCacheClearGenerationBump {
+    id originalReachability = [self.taskMgr valueForKey:@"reachabilityManager"];
+    NSOperationQueue *originQueue = [self.taskMgr valueForKey:@"originThumbQueue"];
+    BOOL wasSuspended = originQueue.isSuspended;
+    id t1 = nil, t2Old = nil, t2New = nil;
+    @try {
+        [originQueue setSuspended:YES];
+        [self.taskMgr setValue:[SeafAlwaysReachableStub new] forKey:@"reachabilityManager"];
+        [self.taskMgr configureMainAppThumbnailSchedulerWithMaxConcurrentPerOrigin:1 maxLongTasks:1];
+
+        id img1 = [self makeFileNamed:@"gen1.jpg" oid:@"oid-gen-1" path:@"/gen1.jpg"];
+        id img2 = [self makeFileNamed:@"gen2.jpg" oid:@"oid-gen-2" path:@"/gen2.jpg"];
+
+        XCTestExpectation *oldEvictedExp = [self expectationWithDescription:@"old waiting entry evicted on clear"];
+        __block BOOL oldSuccess = YES;
+        t1 = [self.taskMgr subscribeThumbForFile:img1 pixelSize:512 priority:200 completion:nil];
+        t2Old = [self.taskMgr subscribeThumbForFile:img2 pixelSize:512 priority:200 completion:^(BOOL success, UIImage *image, int pixelSize, BOOL fallbackEligible) {
+            oldSuccess = success;
+            [oldEvictedExp fulfill];
+        }];
+
+        [self.cache clearThumbMemoryAndFailureCaches];
+        NSUInteger newClearGen = [self.cache thumbCacheClearGeneration];
+
+        t2New = [self.taskMgr subscribeThumbForFile:img2 pixelSize:512 priority:200 completion:nil];
+        [self waitForExpectations:@[oldEvictedExp] timeout:5.0];
+        XCTAssertFalse(oldSuccess);
+
+        NSDictionary *waiting = [self.taskMgr valueForKey:@"waitingThumbEntries"];
+        XCTAssertEqual(waiting.count, 1u);
+        id remainingEntry = waiting.allValues.firstObject;
+        XCTAssertEqual([[remainingEntry valueForKey:@"cacheClearGeneration"] unsignedIntegerValue], newClearGen);
+    } @finally {
+        [self.taskMgr cancelThumbSubscription:t1];
+        [self.taskMgr cancelThumbSubscription:t2Old];
+        [self.taskMgr cancelThumbSubscription:t2New];
+        [self.taskMgr removeAccountQueue:self.connection];
+        [originQueue cancelAllOperations];
+        [originQueue setSuspended:wasSuspended];
+        [self.taskMgr setValue:originalReachability forKey:@"reachabilityManager"];
+    }
+}
+
+- (void)testWaitingEntriesEvictedOn401AuthBackoff {
+    id originalReachability = [self.taskMgr valueForKey:@"reachabilityManager"];
+    NSOperationQueue *originQueue = [self.taskMgr valueForKey:@"originThumbQueue"];
+    BOOL wasSuspended = originQueue.isSuspended;
+    id t1 = nil, t2 = nil;
+    @try {
+        [originQueue setSuspended:YES];
+        [self.taskMgr setValue:[SeafAlwaysReachableStub new] forKey:@"reachabilityManager"];
+        [self.taskMgr configureMainAppThumbnailSchedulerWithMaxConcurrentPerOrigin:1 maxLongTasks:1];
+
+        id img1 = [self makeFileNamed:@"auth1.jpg" oid:@"oid-auth-1" path:@"/auth1.jpg"];
+        id img2 = [self makeFileNamed:@"auth2.jpg" oid:@"oid-auth-2" path:@"/auth2.jpg"];
+
+        XCTestExpectation *evictedExp = [self expectationWithDescription:@"waiting entry evicted on 401 backoff"];
+        __block BOOL img2Success = YES;
+        t1 = [self.taskMgr subscribeThumbForFile:img1 pixelSize:512 priority:200 completion:nil];
+        t2 = [self.taskMgr subscribeThumbForFile:img2 pixelSize:512 priority:200 completion:^(BOOL success, UIImage *image, int pixelSize, BOOL fallbackEligible) {
+            img2Success = success;
+            [evictedExp fulfill];
+        }];
+
+        NSUInteger authGenBefore = [self.connection authGeneration];
+        [self.cache markThumbDownloadUnauthorizedForConnection:self.connection authGeneration:authGenBefore];
+        XCTAssertEqual([self.connection authGeneration], authGenBefore);
+
+        [self.taskMgr drainOriginThumbScheduler];
+        [self waitForExpectations:@[evictedExp] timeout:5.0];
+        XCTAssertFalse(img2Success);
+
+        NSDictionary *waiting = [self.taskMgr valueForKey:@"waitingThumbEntries"];
+        NSDictionary *active = [self.taskMgr valueForKey:@"activeThumbEntries"];
+        XCTAssertEqual(waiting.count, 0u);
+        XCTAssertEqual(active.count, 1u);
+    } @finally {
+        [self.taskMgr cancelThumbSubscription:t1];
+        [self.taskMgr cancelThumbSubscription:t2];
+        [self.taskMgr removeAccountQueue:self.connection];
+        [originQueue cancelAllOperations];
+        [originQueue setSuspended:wasSuspended];
+        [self.taskMgr setValue:originalReachability forKey:@"reachabilityManager"];
+    }
+}
+
+- (void)testFailureCacheIsolatedByAccountIdentifierForSharedRepo {
+    NSString *sharedUrl = [NSString stringWithFormat:@"https://shared-test-%@.example.invalid", NSUUID.UUID.UUIDString];
+    id connA = [[NSClassFromString(@"SeafConnection") alloc] initWithUrl:sharedUrl cacheProvider:nil];
+    id connB = [[NSClassFromString(@"SeafConnection") alloc] initWithUrl:sharedUrl cacheProvider:nil];
+    [connA setValue:[@{@"username": @"userA", @"token": @"tokA", @"link": sharedUrl} mutableCopy] forKey:@"info"];
+    [connB setValue:[@{@"username": @"userB", @"token": @"tokB", @"link": sharedUrl} mutableCopy] forKey:@"info"];
+
+    id fileA = [[NSClassFromString(@"SeafFile") alloc] initWithConnection:connA
+                                                                      oid:@"oid-shared-1"
+                                                                   repoId:@"repo-shared"
+                                                                     name:@"shared.jpg"
+                                                                     path:@"/shared.jpg"
+                                                                    mtime:1700000000
+                                                                     size:1024];
+    id fileB = [[NSClassFromString(@"SeafFile") alloc] initWithConnection:connB
+                                                                      oid:@"oid-shared-1"
+                                                                   repoId:@"repo-shared"
+                                                                     name:@"shared.jpg"
+                                                                     path:@"/shared.jpg"
+                                                                    mtime:1700000000
+                                                                     size:1024];
+
+    [self.cache markThumbDownloadForbiddenForFile:fileA pixelSize:512];
+    [self.cache markThumbDownloadPermanentlyFailedForFile:fileA pixelSize:256];
+
+    XCTAssertTrue([self.cache shouldSkipThumbDownloadForFile:fileA pixelSize:512]);
+    XCTAssertTrue([self.cache shouldSkipThumbDownloadForFile:fileA pixelSize:256]);
+    XCTAssertFalse([self.cache shouldSkipThumbDownloadForFile:fileB pixelSize:512]);
+    XCTAssertFalse([self.cache shouldSkipThumbDownloadForFile:fileB pixelSize:256]);
+
+    [self.taskMgr removeAccountQueue:connA];
+    [self.taskMgr removeAccountQueue:connB];
 }
 
 @end

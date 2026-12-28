@@ -90,8 +90,6 @@ static void SeafThumbReleasePathGenerationIfOwned(NSString *path, NSInteger gene
     }
 }
 
-static const NSInteger kSeafThumbMaxBusyRetriesForFallback = 2;
-
 typedef NS_ENUM(NSInteger, SeafThumbFailureKind) {
     SeafThumbFailureNone,         ///< Not recorded: offline, cancelled, DNS and the like.
     SeafThumbFailureAuth401,      ///< 401: account-scoped short backoff; never permanent, never logs out.
@@ -302,6 +300,13 @@ static SeafThumbFailureKind SeafThumbClassifyFailure(NSHTTPURLResponse *httpResp
         return;
     }
 
+    if (connection.authGeneration != authGen
+        || [SeafCacheManager sharedManager].thumbCacheClearGeneration != clearGen
+        || [[SeafCacheManager sharedManager] isThumbAuthBackedOffForFile:self.file]) {
+        [self finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
+        return;
+    }
+
     // Download to a unique temp file so error bodies (4xx/5xx HTML/JSON) never overwrite `target`.
     NSString *tempDir = SeafStorage.sharedObject.tempDir;
     [[NSFileManager defaultManager] createDirectoryAtPath:tempDir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -345,7 +350,7 @@ static SeafThumbFailureKind SeafThumbClassifyFailure(NSHTTPURLResponse *httpResp
         if (error) {
             cleanupTempFile();
             if (error.code == NSURLErrorCancelled) {
-                Debug(@"Task was cancelled %@", self.file.name);
+                Debug(@"Task was cancelled %@", strongSelf.file.name);
                 SeafThumbReleasePathGenerationIfOwned(target, generation);
                 [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:NO];
             } else {
@@ -367,13 +372,13 @@ static SeafThumbFailureKind SeafThumbClassifyFailure(NSHTTPURLResponse *httpResp
                     case SeafThumbFailureBusy: {
                         NSTimeInterval retryAfter = SeafThumbRetryAfterFromResponse(httpResp);
                         NSInteger busyCount = [[SeafCacheManager sharedManager] markThumbDownloadBusyForFile:strongSelf.file pixelSize:targetSize retryAfter:retryAfter];
-                        fallbackEligible = (targetSize > SEAF_THUMB_PIXEL_SIZE && busyCount >= kSeafThumbMaxBusyRetriesForFallback);
+                        fallbackEligible = (targetSize > SEAF_THUMB_PIXEL_SIZE && busyCount >= SeafThumbBusyFailureLimit);
                         break;
                     }
                     case SeafThumbFailureNone:
                         break;
                 }
-                Debug(@"Thumbnail download failed for %@ (%dpx): %@", self.file.name, targetSize, error);
+                Debug(@"Thumbnail download failed for %@ (%dpx): %@", strongSelf.file.name, targetSize, error);
                 SeafThumbReleasePathGenerationIfOwned(target, generation);
                 [strongSelf finishDownloadThumbOperation:NO image:nil fallbackEligible:fallbackEligible];
             }

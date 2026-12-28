@@ -20,7 +20,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// Upload entry this cell currently shows. Async icon callbacks must check it,
 /// since an index path can be reassigned to a different upload before they land.
 @property (nonatomic, strong, nullable) SeafUploadFile *cellUploadFile;
-@property (nonatomic, strong, nullable) id thumbSubscriptionToken;
 @property (nonatomic, assign, readonly) int displayedThumbPixelSize;
 @property (nonatomic, assign) BOOL isUserEditing;
 @property (nonatomic, getter=isPreviewSelected) BOOL previewSelected;

@@ -11,6 +11,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class SeafConnection;
 
+/// At this many busy responses, allow fallback and end the round until cooldown expires.
+enum { SeafThumbBusyFailureLimit = 2 };
+
 @interface SeafCacheManager (Thumb)
 
 /// Returns the icon for a SeafFile (if it's an image/video, it first tries to get it from the thumbnail cache, if not available, it initiates generation/download logic)
@@ -28,7 +31,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Strict photo whitelist eligible for 512px grid thumbnails (jpg/jpeg/png/heic).
 - (BOOL)isGridHighResPhotoFileName:(NSString *)fileName;
-/// Target thumbnail pixel size for grid cells (512 for eligible photos when enabled, else 256).
+/// Prefer 512px for local encrypted thumbnails and eligible remote grid photos.
 - (int)preferredGridThumbPixelSizeForFile:(SeafFile *)file;
 
 - (UIImage *)thumbForFile:(SeafFile *)file;
@@ -70,7 +73,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// short backoff, and the file is given up for the session after a few of them.
 - (void)markThumbDownloadTransientlyFailedForFile:(SeafFile *)file;
 - (void)markThumbDownloadTransientlyFailedForFile:(SeafFile *)file pixelSize:(int)pixelSize;
-/// Record a busy signal (408/429/502/503/504, request timeout): backoff and capped busy count.
+/// Record a busy signal (408/429/502/503/504, timeout) with a per-round count.
 - (void)markThumbDownloadBusyForFile:(SeafFile *)file;
 - (NSInteger)markThumbDownloadBusyForFile:(SeafFile *)file pixelSize:(int)pixelSize retryAfter:(NSTimeInterval)retryAfter;
 /// Record a 403 forbidden response as a non-permanent short backoff.
@@ -82,6 +85,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)clearThumbDownloadFailedForFile:(SeafFile *)file pixelSize:(int)pixelSize;
 - (void)clearThumbAuthBackoffForAccount:(nullable NSString *)accountIdentifier;
 - (void)clearAllThumbFailureRecords;
+/// Whether this account is currently in a short HTTP 401 backoff window for thumbnails.
+- (BOOL)isThumbAuthBackedOffForFile:(SeafFile *)file;
 /// Whether a thumbnail download should be skipped now (permanent / retry cap reached / within backoff).
 - (BOOL)shouldSkipThumbDownloadForFile:(SeafFile *)file;
 - (BOOL)shouldSkipThumbDownloadForFile:(SeafFile *)file pixelSize:(int)pixelSize;

@@ -189,6 +189,8 @@ static AFHTTPRequestSerializer <AFURLRequestSerialization> * _requestSerializer;
         thumbConfiguration.HTTPMaximumConnectionsPerHost = 4;
         _thumbSessionMgr = [[AFHTTPSessionManager alloc] initWithBaseURL:[NSURL URLWithString:self.address] sessionConfiguration:thumbConfiguration];
         _thumbSessionMgr.responseSerializer = [AFHTTPResponseSerializer serializer];
+        dispatch_queue_attr_t thumbQueueAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        _thumbSessionMgr.completionQueue = dispatch_queue_create("com.seafile.thumb.completion", thumbQueueAttr);
 
         _authGeneration = 1;
         
@@ -2075,6 +2077,7 @@ static int SeafNormalizedThumbnailPixelSize(int requested) {
     [Utils dict:_info setObject:[[NSDictionary alloc] init] forKey:@"repopassword"];
     [Utils dict:_info setObject:[[NSDictionary alloc] init] forKey:@"repoInfo"];
     [self saveAccountInfo];
+    [[SeafCacheManager sharedManager] clearThumbMemoryAndFailureCaches];
     // The encrypted libraries are locked again: the Files app must stop
     // serving them now, not after the next library list from the server.
     [self notifyFileProviderChange:SeafFileProviderSignalTypeRoot repoId:nil];

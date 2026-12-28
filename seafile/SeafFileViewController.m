@@ -35,6 +35,7 @@
 #import "SeafDateFormatter.h"
 #import "ExtentedString.h"
 #import "UIViewController+Extend.h"
+#import "UIImageView+SeafThumb.h"
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
 #import <objc/runtime.h>
@@ -3246,6 +3247,7 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
 
     // Hidden list table must never trigger thumbnail requests while grid mode is active.
     if ([self isGridModeActive] || self.tableView.hidden) {
+        [cell.imageView seaf_cancelThumbLoad];
         [Utils setThumbImage:sfile.fileTypeIcon onImageView:cell.imageView style:SeafThumbPreviewStyleIcon];
         return;
     }
@@ -3253,75 +3255,10 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
         [cell resetCellFile];
         cell.cellSeafFile = sfile;
     }
-    if (!sfile || sfile.isDeleted || ![Utils isServerThumbFile:sfile.name]) {
-        [Utils setThumbImage:sfile.fileTypeIcon onImageView:cell.imageView style:SeafThumbPreviewStyleIcon];
-        return;
-    }
-    if (sfile.oid.length == 0 && [Utils isMainApp]) {
-        NSString *cacheOid = [[SeafRealmManager shared] getOidForUniKey:sfile.uniqueKey serverMtime:sfile.mtime];
-        if (cacheOid.length > 0) {
-            sfile.oid = cacheOid;
-        }
-    }
-
-    SeafCacheManager *cache = [SeafCacheManager sharedManager];
-    int memSize = 0;
-    UIImage *memImg = [cache memoryThumbForFile:sfile preferredSize:SEAF_THUMB_PIXEL_SIZE resolvedSize:&memSize];
-    if (memImg) {
-        [Utils setThumbImage:memImg onImageView:cell.imageView
-                       style:[Utils thumbPreviewStyleForFileName:sfile.name hasThumb:YES]];
-        return;
-    }
-    [Utils setThumbImage:sfile.fileTypeIcon onImageView:cell.imageView style:SeafThumbPreviewStyleIcon];
-
-    BOOL encrypted = [sfile.connection isEncrypted:sfile.repoId];
-    BOOL decrypted = encrypted && [sfile.connection isDecrypted:sfile.repoId];
-    if (encrypted && !decrypted) {
-        return;
-    }
-
-    NSUInteger loadGen = cell.thumbLoadGeneration;
-    __weak SeafCell *weakCell = cell;
-    __weak typeof(self) weakSelf = self;
-    [cache loadCachedThumbForFile:sfile preferredSize:SEAF_THUMB_PIXEL_SIZE completion:^(UIImage * _Nullable diskImg, int resolvedSize) {
-        SeafCell *strongCell = weakCell;
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongCell || !strongSelf || strongCell.thumbLoadGeneration != loadGen || strongCell.cellSeafFile != sfile) {
-            return;
-        }
-        if ([strongSelf isGridModeActive] || strongSelf.tableView.hidden) {
-            return;
-        }
-        if (diskImg) {
-            [Utils setThumbImage:diskImg onImageView:strongCell.imageView
-                           style:[Utils thumbPreviewStyleForFileName:sfile.name hasThumb:YES]];
-            return;
-        }
-        if (encrypted || strongCell.thumbSubscriptionToken) {
-            return;
-        }
-        if ([cache canFetchRemoteThumbForFile:sfile pixelSize:SEAF_THUMB_PIXEL_SIZE]) {
-            id token = [[SeafDataTaskManager sharedObject] subscribeThumbForFile:sfile
-                                                                       pixelSize:SEAF_THUMB_PIXEL_SIZE
-                                                                        priority:200
-                                                                      completion:^(BOOL success, UIImage * _Nullable image, int resolvedPixelSize, BOOL fallbackEligible) {
-                SeafCell *cbCell = weakCell;
-                if (!cbCell || cbCell.thumbLoadGeneration != loadGen || cbCell.cellSeafFile != sfile) {
-                    return;
-                }
-                cbCell.thumbSubscriptionToken = nil;
-                if (success && image) {
-                    [Utils setThumbImage:image onImageView:cbCell.imageView
-                                   style:[Utils thumbPreviewStyleForFileName:sfile.name hasThumb:YES]];
-                }
-            }];
-            if (strongCell.thumbLoadGeneration == loadGen && strongCell.cellSeafFile == sfile) {
-                strongCell.thumbSubscriptionToken = token;
-            } else if (token) {
-                [[SeafDataTaskManager sharedObject] cancelThumbSubscription:token];
-            }
-        }
-    }];
+    [cell.imageView seaf_setThumbForFile:sfile
+                              targetSize:SEAF_THUMB_PIXEL_SIZE
+                             placeholder:sfile.fileTypeIcon
+                               completed:nil];
 }
 
 - (SeafBase *)getDentrybyIndexPath:(NSIndexPath *)indexPath tableView:(UITableView *)tableView
@@ -3452,6 +3389,9 @@ static const CGFloat kNavBarIconGlyphSize = 20.0;
 - (void)updateEntryCellThumbnail:(SeafFile *)entry
 {
     if (!entry) return;
+    if ([entry.connection isEncrypted:entry.repoId] && ![entry.connection isDecrypted:entry.repoId]) {
+        return;
+    }
     @try {
         NSIndexPath *path = nil;
         id cell = [self getEntryCell:entry indexPath:&path];

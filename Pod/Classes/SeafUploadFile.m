@@ -353,9 +353,28 @@
         }
         
         if (!self.uploadFileAutoSync) {
-            [Utils linkFileAtPath:self.lpath to:[SeafStorage.sharedObject documentPath:fOid] error:nil];
+            NSString *docPath = [SeafStorage.sharedObject documentPath:fOid];
+            BOOL linked = [Utils linkFileAtPath:self.lpath to:docPath error:nil];
             [self updateSeafFileStatusWithOid:fOid];
+            if (fOid.length > 0 && [self isImageFile]) {
+                if (linked || [Utils fileExistsAtPath:docPath]) {
+                    [[SeafCacheManager sharedManager] seedGridThumbFromLocalImagePath:docPath forOid:fOid];
+                } else if (self.lpath.length > 0 && [Utils fileExistsAtPath:self.lpath]) {
+                    NSData *localImageData = [NSData dataWithContentsOfFile:self.lpath options:NSDataReadingUncached error:nil];
+                    if (localImageData.length > 0) {
+                        [[SeafCacheManager sharedManager] seedGridThumbFromLocalImageData:localImageData forOid:fOid];
+                    }
+                }
+            }
         } else {
+            // Capture local image bytes before cleanup unlinks self.lpath so
+            // auto-synced photos immediately land in `{oid}-512px` grid cache.
+            if (fOid.length > 0 && [self isImageFile] && self.lpath.length > 0 && [Utils fileExistsAtPath:self.lpath]) {
+                NSData *localImageData = [NSData dataWithContentsOfFile:self.lpath options:NSDataReadingUncached error:nil];
+                if (localImageData.length > 0) {
+                    [[SeafCacheManager sharedManager] seedGridThumbFromLocalImageData:localImageData forOid:fOid];
+                }
+            }
             // For auto sync photos, release local cache files immediately.
             [self cleanup];
         }
@@ -538,15 +557,6 @@
 
 - (void)uploadComplete:(NSString *)oid error:(NSError *)error
 {
-    // Capture local image bytes before cleanup/delegate can remove self.lpath so
-    // the freshly uploaded photo immediately lands in `{oid}-512px` grid cache.
-    NSData *localImageData = nil;
-    if (!error && oid.length > 0 && [self isImageFile] && self.lpath.length > 0 && [Utils fileExistsAtPath:self.lpath]) {
-        localImageData = [NSData dataWithContentsOfFile:self.lpath options:NSDataReadingMappedIfSafe error:nil];
-    }
-    if (localImageData.length > 0) {
-        [[SeafCacheManager sharedManager] seedGridThumbFromLocalImageData:localImageData forOid:oid];
-    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.completionBlock) { // It seems this can be removed
             self.completionBlock(self, oid, error);

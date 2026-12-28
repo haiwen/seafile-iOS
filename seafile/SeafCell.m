@@ -8,7 +8,7 @@
 
 #import "SeafCell.h"
 #import "Utils.h"
-#import "SeafDataTaskManager.h"
+#import "UIImageView+SeafThumb.h"
 #import "SeafTheme.h"
 
 @interface SeafCell ()
@@ -277,13 +277,10 @@
     [self resetCellFile];
 }
 
-// Cancel only this cell's subscription when present; fall back to legacy cancel for callers without a token.
+// Cancel any UIImageView thumbnail load first; fall back to legacy cancel for callers using sfile.icon.
 - (void)resetCellFile {
-    self.thumbLoadGeneration += 1;
-    if (self.thumbSubscriptionToken) {
-        [[SeafDataTaskManager sharedObject] cancelThumbSubscription:self.thumbSubscriptionToken];
-        self.thumbSubscriptionToken = nil;
-    } else if (self.cellSeafFile) {
+    [self.imageView seaf_cancelThumbLoad];
+    if (self.cellSeafFile) {
         [self.cellSeafFile cancelNotDisplayThumb];
     }
     self.cellSeafFile = nil;

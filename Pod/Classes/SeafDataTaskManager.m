@@ -41,6 +41,7 @@ typedef void (^SeafThumbSubscriberBlock)(BOOL success, UIImage * _Nullable image
 @property (nonatomic, strong) SeafFile *file;
 @property (nonatomic, assign) int pixelSize;
 @property (nonatomic, assign) NSUInteger authGeneration;
+@property (nonatomic, assign) NSUInteger cacheClearGeneration;
 @property (nonatomic, assign) BOOL isLongTask;
 @property (nonatomic, assign) NSInteger priority;
 @property (nonatomic, assign) NSUInteger sequence;
@@ -58,11 +59,12 @@ static NSString *SeafThumbOriginKey(SeafConnection *conn) {
     return [NSString stringWithFormat:@"%@://%@:%ld", scheme, host, (long)port];
 }
 
-static NSString *SeafThumbCoalescingKey(SeafFile *file, int pixelSize, NSUInteger authGen) {
+static NSString *SeafThumbCoalescingKey(SeafFile *file, int pixelSize, NSUInteger authGen, NSUInteger cacheClearGen) {
     NSString *versionKey = file.oid.length > 0 ? file.oid : [NSString stringWithFormat:@"m%lld", file.mtime];
-    return [NSString stringWithFormat:@"%@|%lu|%@|%@|%@|%d",
+    return [NSString stringWithFormat:@"%@|%lu|%lu|%@|%@|%@|%d",
             file.connection.accountIdentifier ?: @"",
             (unsigned long)authGen,
+            (unsigned long)cacheClearGen,
             file.repoId ?: @"",
             file.path ?: @"",
             versionKey,
@@ -238,14 +240,25 @@ static NSString *SeafThumbCoalescingKey(SeafFile *file, int pixelSize, NSUIntege
         return nil;
     }
 
+    SeafCacheManager *cache = [SeafCacheManager sharedManager];
+    if ([cache isThumbAuthBackedOffForFile:file]) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, nil, normalizedSize, NO);
+            });
+        }
+        return nil;
+    }
+
     NSUInteger authGen = file.connection.authGeneration;
+    NSUInteger clearGen = cache.thumbCacheClearGeneration;
     if (!self.usesOriginThumbnailScheduler) {
         SeafThumbSubscriptionToken *token = [SeafThumbSubscriptionToken new];
         token.tokenId = NSUUID.UUID.UUIDString;
         SeafThumbOperation *op = [[SeafThumbOperation alloc] initWithSeafFile:file];
         op.pixelSize = normalizedSize;
         op.authGeneration = authGen;
-        op.cacheClearGeneration = [SeafCacheManager sharedManager].thumbCacheClearGeneration;
+        op.cacheClearGeneration = clearGen;
         op.skipsLegacyFileCallback = YES;
         SeafThumbSubscriberBlock subscriberBlock = completion ? (SeafThumbSubscriberBlock)[completion copy] : nil;
         op.operationCompletionBlock = ^(BOOL success, UIImage * _Nullable image, int resolvedPixelSize, BOOL fallbackEligible) {
@@ -261,7 +274,7 @@ static NSString *SeafThumbCoalescingKey(SeafFile *file, int pixelSize, NSUIntege
         return token;
     }
 
-    NSString *key = SeafThumbCoalescingKey(file, normalizedSize, authGen);
+    NSString *key = SeafThumbCoalescingKey(file, normalizedSize, authGen, clearGen);
     SeafThumbSubscriptionToken *token = [SeafThumbSubscriptionToken new];
     token.tokenId = NSUUID.UUID.UUIDString;
     token.coalescingKey = key;
@@ -277,6 +290,7 @@ static NSString *SeafThumbCoalescingKey(SeafFile *file, int pixelSize, NSUIntege
             entry.file = file;
             entry.pixelSize = normalizedSize;
             entry.authGeneration = authGen;
+            entry.cacheClearGeneration = clearGen;
             entry.isLongTask = [Utils isServerThumbDocumentFile:file.name] || [Utils isServerThumbVideoFile:file.name];
             entry.priority = priority;
             entry.sequence = self.nextThumbSequence++;
@@ -361,9 +375,14 @@ static NSString *SeafThumbCoalescingKey(SeafFile *file, int pixelSize, NSUIntege
         if (!self.usesOriginThumbnailScheduler || self.waitingThumbEntries.count == 0) {
             return;
         }
+        SeafCacheManager *cache = [SeafCacheManager sharedManager];
+        NSUInteger currentClearGen = cache.thumbCacheClearGeneration;
         for (NSString *key in [self.waitingThumbEntries.allKeys copy]) {
             SeafThumbSchedulerEntry *entry = self.waitingThumbEntries[key];
-            if (!entry.file.connection || entry.file.connection.authGeneration != entry.authGeneration) {
+            if (!entry.file.connection
+                || entry.file.connection.authGeneration != entry.authGeneration
+                || entry.cacheClearGeneration != currentClearGen
+                || [cache isThumbAuthBackedOffForFile:entry.file]) {
                 NSArray<SeafThumbSubscriberBlock> *callbacks = [entry.subscribers.allValues copy];
                 int pixelSize = entry.pixelSize;
                 for (NSString *tid in entry.subscribers.allKeys) {
@@ -415,7 +434,7 @@ static NSString *SeafThumbCoalescingKey(SeafFile *file, int pixelSize, NSUIntege
             SeafThumbOperation *op = [[SeafThumbOperation alloc] initWithSeafFile:best.file];
             op.pixelSize = best.pixelSize;
             op.authGeneration = best.authGeneration;
-            op.cacheClearGeneration = [SeafCacheManager sharedManager].thumbCacheClearGeneration;
+            op.cacheClearGeneration = best.cacheClearGeneration;
             op.skipsLegacyFileCallback = YES;
             best.runningOp = op;
 
