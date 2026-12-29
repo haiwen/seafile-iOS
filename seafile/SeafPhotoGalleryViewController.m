@@ -2912,9 +2912,12 @@ static inline CGFloat seaf_lerp(CGFloat a, CGFloat b, CGFloat t) { return a + (b
     if ((NSUInteger)nearest == self.currentIndex) {
         // No net page change vs the gallery's last-settled index. The
         // pager may still be parked at nearest (== currentIndex) from
-        // mid-drag jumps that ultimately rebounded back. Just re-expand
-        // the (still-current) cell to its true wAR and recenter.
+        // mid-drag jumps that ultimately rebounded back. A long scrub can
+        // recycle the original page and clear its current-page flag.
         self.thumbDriving = NO;
+        if (!self.currentContentVC.isCurrentVisiblePage) {
+            [self.currentContentVC didBecomeCurrentVisiblePage];
+        }
         [self expandStripForIndex:self.currentIndex animated:YES];
         [self updateThumbnailOverlaysVisibility];
         return;
