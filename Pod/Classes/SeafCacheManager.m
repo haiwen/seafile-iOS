@@ -6,6 +6,7 @@
 //
 
 #import "SeafCacheManager.h"
+#import "SeafCacheManager+Thumb.h"
 #import "SeafRealmManager.h"
 #import "SeafStorage.h"
 #import "SeafFile.h"
@@ -13,6 +14,7 @@
 #import "Debug.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <UIKit/UIKit.h>
+#import <ImageIO/ImageIO.h>
 
 // Grid view keeps many decoded thumbs alive at once. Thumbs are requested at
 // SEAF_THUMB_PIXEL_SIZE (256px, ~256KB decoded), so the 250 count limit binds long
@@ -33,6 +35,7 @@
 // not the source data and intermediate bitmaps alive during decoding.
 @property (nonatomic, strong) NSOperationQueue *thumbWarmQueue;
 @property (nonatomic, strong) NSMutableSet<NSString *> *warmingThumbPaths;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableSet<SeafFile *> *> *pendingAPNGThumbs;
 @property (nonatomic, copy) NSString *fileCachePath;
 @property (nonatomic, copy) NSString *thumbDiskCachePath;
 @property (nonatomic, copy) NSString *imageDiskCachePath; // URL 图片磁盘缓存目录
@@ -67,6 +70,7 @@
         _thumbWarmQueue.maxConcurrentOperationCount = THUMB_WARM_MAX_CONCURRENCY;
         _thumbWarmQueue.qualityOfService = NSQualityOfServiceUtility;
         _warmingThumbPaths = [NSMutableSet set];
+        _pendingAPNGThumbs = [NSMutableDictionary dictionary];
 
         _imageMemoryCache = [[NSCache alloc] init];
         _imageMemoryCache.totalCostLimit = 50 * 1024 * 1024; // 与评论页一致的约束
@@ -105,6 +109,71 @@
         return nil;
     }
     return [self.thumbMemoryCache objectForKey:key];
+}
+
+static UIImage *SeafAPNGFirstFrame(NSString *path)
+{
+    NSDictionary *options = @{ (id)kCGImageSourceShouldCache: @NO };
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)options);
+    if (!source) return nil;
+    NSDictionary *thumbOptions = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @(SEAF_THUMB_PIXEL_SIZE),
+        (id)kCGImageSourceShouldCacheImmediately: @YES
+    };
+    CGImageRef frame = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)thumbOptions);
+    CFRelease(source);
+    if (!frame) return nil;
+    UIImage *thumb = [UIImage imageWithCGImage:frame];
+    CGImageRelease(frame);
+    return thumb;
+}
+
+- (void)generateAPNGThumbnailForFile:(SeafFile *)file {
+    NSString *oid = file.oid;
+    if (!oid.length || file.isDeleted || ![Utils isAPNGFile:file.name]) return;
+    if ([file.connection isEncrypted:file.repoId] && ![file.connection isDecrypted:file.repoId]) return;
+
+    // Only use bytes for the current version. An older ooid may still be on disk.
+    NSString *sourcePath = [SeafStorage.sharedObject documentPath:oid];
+    if (![Utils fileExistsAtPath:sourcePath]) return;
+    NSString *path = [self thumbPath:oid sFile:file];
+    if (!path.length) return;
+    @synchronized (self.pendingAPNGThumbs) {
+        NSMutableSet *waiting = self.pendingAPNGThumbs[path];
+        if (waiting) {
+            [waiting addObject:file];
+            return;
+        }
+        self.pendingAPNGThumbs[path] = [NSMutableSet setWithObject:file];
+    }
+
+    [self.thumbWarmQueue addOperationWithBlock:^{
+        UIImage *thumb = [self getThumbFromCache:path] ?: [self warmThumbCacheAtPath:path];
+        if (!thumb) {
+            thumb = SeafAPNGFirstFrame(sourcePath);
+            if (thumb) {
+                // A static PNG preserves transparent pixels in the first frame.
+                [UIImagePNGRepresentation(thumb) writeToFile:path atomically:YES];
+                [self saveThumbToCache:thumb key:path];
+            }
+        }
+        BOOL success = thumb != nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSSet<SeafFile *> *waiting;
+            @synchronized (self.pendingAPNGThumbs) {
+                waiting = self.pendingAPNGThumbs[path];
+                [self.pendingAPNGThumbs removeObjectForKey:path];
+            }
+            for (SeafFile *item in waiting) {
+                if ([item.oid isEqualToString:oid] && !item.isDeleted) {
+                    [item finishDownloadThumb:success];
+                }
+            }
+        });
+    }];
 }
 
 - (UIImage *)warmThumbCacheAtPath:(NSString *)path {

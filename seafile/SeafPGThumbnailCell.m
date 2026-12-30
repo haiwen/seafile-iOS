@@ -4,7 +4,7 @@
 @interface SeafPGThumbnailCell ()
 @property (nonatomic, strong, readwrite) UIImageView *thumbnailImageView;
 @property (nonatomic, strong, readwrite) UIActivityIndicatorView *loadingIndicator;
-@property (nonatomic, weak) SeafPGThumbnailCellViewModel *currentViewModel; // To manage callbacks
+@property (nonatomic, strong) SeafPGThumbnailCellViewModel *currentViewModel;
 @end
 
 @implementation SeafPGThumbnailCell
@@ -65,15 +65,14 @@
     // The ViewModel will handle the actual loading and then trigger an update.
     // The cell just needs to observe the ViewModel's onUpdate block.
     __weak typeof(self) weakSelf = self;
+    __weak SeafPGThumbnailCellViewModel *weakModel = viewModel;
     viewModel.onUpdate = ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.currentViewModel != viewModel) {
-            // This cell is either deallocated or reused for a different ViewModel.
-            return;
-        }
-        // Ensure UI updates are on the main thread
         dispatch_async(dispatch_get_main_queue(), ^{
-            UIImage *updatedImageToDisplay = viewModel.thumbnailImage ?: [UIImage imageNamed:@"gallery_placeholder.png"];
+            // A cell may have been reused between the callback and this UI update.
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            SeafPGThumbnailCellViewModel *model = weakModel;
+            if (!model || strongSelf.currentViewModel != model) return;
+            UIImage *updatedImageToDisplay = model.thumbnailImage ?: [UIImage imageNamed:@"gallery_placeholder.png"];
             strongSelf.thumbnailImageView.image = updatedImageToDisplay;
 
             UIImage *failureImage = [UIImage imageNamed:@"gallery_failed.png"];
@@ -83,7 +82,7 @@
                 strongSelf.thumbnailImageView.contentMode = UIViewContentModeScaleAspectFill;
             }
 
-            if (viewModel.isLoading) {
+            if (model.isLoading) {
                 [strongSelf.loadingIndicator startAnimating];
             } else {
                 [strongSelf.loadingIndicator stopAnimating];
@@ -115,4 +114,4 @@
     _currentViewModel.onUpdate = nil;
 }
 
-@end 
+@end

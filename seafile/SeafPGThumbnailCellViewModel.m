@@ -31,9 +31,8 @@
             self.thumbnailImage = thumb;
             self.isLoading = NO;
         } else {
-            // If it's an image file and no thumb, it might be loading or need to load
-            self.thumbnailImage = [UIImage imageNamed:@"gallery_placeholder.png"]; // Or your preferred placeholder
-            self.isLoading = [seafFile isImageFile]; // isLoading is true if it's an image and needs loading
+            self.thumbnailImage = [UIImage imageNamed:@"gallery_placeholder.png"];
+            self.isLoading = [Utils isServerThumbImageFile:seafFile.name] && seafFile.isImageFile;
         }
     } else if ([self.previewItem isKindOfClass:[SeafUploadFile class]]) {
         SeafUploadFile *uploadFile = (SeafUploadFile *)self.previewItem;
@@ -78,45 +77,37 @@
         }
 
         if ([seafFile isImageFile]) {
-            self.isLoading = YES;
+            // Local-only images may have to wait for a future original download.
+            // Keep the placeholder without spinning or requesting a server thumbnail.
+            BOOL requestServerThumb = [Utils isServerThumbImageFile:seafFile.name];
+            self.isLoading = requestServerThumb;
             // Ensure onUpdate is called for initial loading state if it wasn't already.
             if (self.onUpdate) {
                  self.onUpdate();
             }
 
             __weak typeof(self) weakSelf = self;
+            __weak SeafFile *weakFile = seafFile;
             // Important: Use a new block each time, don't rely on a single stored block if this method can be called multiple times.
             [seafFile setThumbCompleteBlock:^(BOOL success) {
                 __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf || strongSelf.currentSeafFileForThumbLoading != seafFile) {
+                SeafFile *file = weakFile;
+                if (!strongSelf || !file || strongSelf.currentSeafFileForThumbLoading != file) {
                     // ViewModel might have been reused for another item, or this is an old callback.
                     return;
                 }
 
-                // Perform UI updates on the main thread
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (success) {
-                        UIImage *currentThumbImage = [seafFile thumb];
-                        if (currentThumbImage) {
-                            strongSelf.thumbnailImage = currentThumbImage;
-                            strongSelf.isLoading = NO;
-                        } else {
-                            // Treat this as a failure to prevent a loop.
-                            strongSelf.thumbnailImage = [UIImage imageNamed:@"gallery_failed.png"];
-                            strongSelf.isLoading = NO;
-                        }
-                    } else {
-                        strongSelf.thumbnailImage = [UIImage imageNamed:@"gallery_failed.png"];
-                        strongSelf.isLoading = NO;
-                    }
-                    if (strongSelf.onUpdate) {
-                        strongSelf.onUpdate();
-                    }
-                });
+                // SeafFile delivers thumbnail completions on the main queue.
+                UIImage *image = success ? file.thumb : nil;
+                strongSelf.thumbnailImage = image ?: [UIImage imageNamed:requestServerThumb ? @"gallery_failed.png" : @"gallery_placeholder.png"];
+                strongSelf.isLoading = NO;
+                if (strongSelf.onUpdate) strongSelf.onUpdate();
             }];
 
-            SeafPhotoThumb *thumbTask = [[SeafPhotoThumb alloc] initWithSeafFile:seafFile];
-            [[SeafDataTaskManager sharedObject] addThumbTask:thumbTask];
+            if (requestServerThumb) {
+                SeafPhotoThumb *thumbTask = [[SeafPhotoThumb alloc] initWithSeafFile:seafFile];
+                [[SeafDataTaskManager sharedObject] addThumbTask:thumbTask];
+            }
         } else {
             // Not an image file
             self.thumbnailImage = [UIImage imageNamed:@"gallery_failed.png"];

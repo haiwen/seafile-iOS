@@ -2191,6 +2191,16 @@ static inline CGFloat seaf_lerp(CGFloat a, CGFloat b, CGFloat t) { return a + (b
     }
 }
 
+- (void)thumbnailDownload:(id)entry complete:(BOOL)success {
+    // Bottom thumbnail strip cells observe `thumbCompleteBlock` directly.
+    // Implementing this avoids `SeafFile`'s backward-compat fallback calling
+    // `download:complete:NO`, which would trigger `showErrorImage`, bump
+    // `imageLoadGeneration`, and drop in-flight full-image load callbacks.
+    if ([self.masterVc respondsToSelector:@selector(thumbnailDownload:complete:)]) {
+        [self.masterVc thumbnailDownload:entry complete:success];
+    }
+}
+
 - (void)download:(SeafBase *)entry progress:(float)progress {
     // This is called to update download progress
     if (![entry isKindOfClass:[SeafFile class]]) return;
@@ -2912,9 +2922,12 @@ static inline CGFloat seaf_lerp(CGFloat a, CGFloat b, CGFloat t) { return a + (b
     if ((NSUInteger)nearest == self.currentIndex) {
         // No net page change vs the gallery's last-settled index. The
         // pager may still be parked at nearest (== currentIndex) from
-        // mid-drag jumps that ultimately rebounded back. Just re-expand
-        // the (still-current) cell to its true wAR and recenter.
+        // mid-drag jumps that ultimately rebounded back. A long scrub can
+        // recycle the original page and clear its current-page flag.
         self.thumbDriving = NO;
+        if (!self.currentContentVC.isCurrentVisiblePage) {
+            [self.currentContentVC didBecomeCurrentVisiblePage];
+        }
         [self expandStripForIndex:self.currentIndex animated:YES];
         [self updateThumbnailOverlaysVisibility];
         return;

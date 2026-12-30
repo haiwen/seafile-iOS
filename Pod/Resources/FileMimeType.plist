@@ -28,6 +28,8 @@
 	<string>application/x-mpeg</string>
 	<key>ani</key>
 	<string>application/octet-stream</string>
+	<key>apng</key>
+	<string>image/apng</string>
 	<key>asc</key>
 	<string>text/plain</string>
 	<key>asd</key>

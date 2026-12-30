@@ -53,6 +53,11 @@
 - (void)performLoadUnderlyingImageAndNotify {
     if ([self.file isKindOfClass:[SeafFile class]]) {
         SeafFile *sfile = (SeafFile *)self.file;
+        if (![Utils isServerThumbImageFile:sfile.name]) {
+            // The thumb getter already requested local generation if possible.
+            [self imageLoadingComplete];
+            return;
+        }
         [sfile setThumbCompleteBlock:^(BOOL ret) {
             self.underlyingImage = [self.file thumb];
             dispatch_async(dispatch_get_main_queue(), ^{

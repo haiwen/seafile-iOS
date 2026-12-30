@@ -23,8 +23,10 @@
 #import "SeafErrorPlaceholderView.h"
 #import "SeafLivePhotoPlayerView.h"
 #import "SeafMotionPhotoExtractor.h"
+#import "SeafAnimatedImagePlayer.h"
 #import "SeafSdocService.h"
 #import "SeafSdocProfileAssembler.h"
+#import <Accessibility/Accessibility.h>
 
 @interface SeafPhotoContentViewController ()<UIScrollViewDelegate, SeafLivePhotoPlayerViewDelegate>
 @property (nonatomic, strong, readwrite) UIScrollView  *scrollView;
@@ -53,8 +55,7 @@
 /// Contains icon + "LIVE" text, similar to iOS native style
 @property (nonatomic, strong) UIView *livePhotoBadge;
 
-/// YES while this VC is the gallery's currently visible page.
-@property (nonatomic, assign) BOOL isCurrentVisiblePage;
+@property (nonatomic, assign, readwrite) BOOL isCurrentVisiblePage;
 
 /// YES if `didBecomeCurrentVisiblePage` was called before the live photo
 /// player view was set up. The auto-preview will be triggered later, once
@@ -90,6 +91,13 @@
 /// the entire info-panel + EXIF layout pass runs against CGRectZero and
 /// produces garbage frames (e.g. EXIF container at {{-16, 174}, {32, 110}}).
 @property (nonatomic, strong, nullable) NSNumber *pendingInfoSyncShow;
+
+@property (nonatomic, strong, nullable) SeafAnimatedImagePlayer *animatedImagePlayer;
+@property (nonatomic, assign) NSUInteger imageLoadGeneration;
+@property (nonatomic, assign) BOOL needsAnimatedReprobe;
+@property (nonatomic, assign) BOOL isAppInBackground;
+/// A full-screen presentation can hide the view without changing the current page.
+@property (nonatomic, assign) BOOL animatedPlaybackSuspended;
 
 @end
 
@@ -153,6 +161,27 @@
     
     // Initialize placeholder image flag
     self.isDisplayingPlaceholderOrErrorImage = NO;
+
+    self.isAppInBackground = ([UIApplication sharedApplication].applicationState == UIApplicationStateBackground);
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAppDidEnterBackground:)
+                                                 name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAppWillEnterForeground:)
+                                                 name:UIApplicationWillEnterForegroundNotification
+                                               object:nil];
+    if (@available(iOS 17.0, *)) {
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleAnimatedImagesSettingChanged:)
+                                                     name:AXAnimatedImagesEnabledDidChangeNotification
+                                                   object:nil];
+    }
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self teardownAnimatedImagePlayer];
 }
 
 - (void)setupScrollView {
@@ -769,6 +798,9 @@
 }
 
 - (void)loadImage {
+    [self teardownAnimatedImagePlayer];
+    NSUInteger expectedLoadGen = self.imageLoadGeneration;
+
     // At the beginning of loadImage, remove any existing error view
     if (self.errorPlaceholderView) {
         [self.errorPlaceholderView removeFromSuperview];
@@ -790,65 +822,80 @@
             // the spinner immediately just produces a one-frame flash on
             // every cached swipe. Defer it; the completion always calls
             // hideLoadingIndicator, so a fast load is naturally a no-op.
-            NSString *expectedName = self.seafFile.name;
+            SeafFile *expectedFile = (SeafFile *)self.seafFile;
+            NSString *expectedOoid = expectedFile.ooid;
             __block BOOL imageLoadResolved = NO;
+            __weak typeof(self) weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                if (imageLoadResolved) return;
-                if (!self.seafFile || ![self.seafFile.name isEqualToString:expectedName]) return;
-                if (self.imageView.image) return;
-                [self showLoadingIndicator];
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf || imageLoadResolved) return;
+                if (![strongSelf isValidLoadGeneration:expectedLoadGen expectedFile:expectedFile expectedOoid:expectedOoid]) return;
+                if (strongSelf.imageView.image) return;
+                [strongSelf showLoadingIndicator];
             });
 
-            [((SeafFile *)self.seafFile) getImageWithCompletion:^(UIImage *image) {
+            [expectedFile getImageWithCompletion:^(UIImage *image) {
 
                 dispatch_async(dispatch_get_main_queue(), ^{
                     // Mark resolved on main queue so the deferred-show closure
                     // sees this write before it runs.
                     imageLoadResolved = YES;
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (!strongSelf) return;
                     // Allow image loading even when view isn't visible — adjacent
                     // pages pre-fetched by UIPageViewController need their images
                     // set before becoming visible during a page transition.
-                    // Only skip if the seafFile has changed (VC was recycled).
-                    if (!self.seafFile || ![self.seafFile.name isEqualToString:expectedName]) {
-                        [self hideLoadingIndicator];
+                    // Drop stale callbacks after reuse, reload, or memory release.
+                    if (![strongSelf isValidLoadGeneration:expectedLoadGen expectedFile:expectedFile expectedOoid:expectedOoid]) {
                         return;
                     }
                     
                     if (image) {
                         // This prevents the brief flash of white/blank screen
-                        self.imageView.image = image;
-                        self.isDisplayingPlaceholderOrErrorImage = NO; // Clear flag when setting real image
-                        [self updateScrollViewContentSize];
+                        strongSelf.imageView.image = image;
+                        strongSelf.isDisplayingPlaceholderOrErrorImage = NO; // Clear flag when setting real image
+                        [strongSelf updateScrollViewContentSize];
                         
                         // Ensure error view is removed if it was somehow still there
-                        if (self.errorPlaceholderView) {
-                            [self.errorPlaceholderView removeFromSuperview];
-                            self.errorPlaceholderView = nil;
+                        if (strongSelf.errorPlaceholderView) {
+                            [strongSelf.errorPlaceholderView removeFromSuperview];
+                            strongSelf.errorPlaceholderView = nil;
                         }
-                        self.isDisplayingPlaceholderOrErrorImage = NO; // Ensure flag is cleared on success
+                        strongSelf.isDisplayingPlaceholderOrErrorImage = NO; // Ensure flag is cleared on success
 
                         // If we have the file path, get the data to display EXIF info and check for Motion Photo
-                        if (((SeafFile *)self.seafFile).ooid) {
-                            NSString *path = [SeafStorage.sharedObject documentPath:((SeafFile *)self.seafFile).ooid];
+                        if (expectedFile.ooid) {
+                            NSString *path = [SeafStorage.sharedObject documentPath:expectedFile.ooid];
                             NSData *data = [NSData dataWithContentsOfFile:path];
                             if (data) {
-                                [self displayExifData:data];
+                                [strongSelf displayExifData:data];
                                 
                                 // Check if this is a Motion Photo and setup player
-                                [self checkAndSetupMotionPhotoWithData:data];
+                                [strongSelf checkAndSetupMotionPhotoWithData:data];
                             } else {
                             }
                         }
+
+                        NSString *rawPath = [strongSelf resolvedAnimatedImagePathForSeafFile:expectedFile];
+                        if (rawPath.length > 0 && !strongSelf.isMotionPhoto
+                            && [strongSelf isValidLoadGeneration:expectedLoadGen expectedFile:expectedFile expectedOoid:expectedOoid]) {
+                            [strongSelf probeAndSetupAnimatedImageAtPath:rawPath
+                                                                fileName:expectedFile.name
+                                                        coverDisplaySize:image.size
+                                                            expectedFile:expectedFile
+                                                            expectedOoid:expectedOoid
+                                                      expectedGeneration:expectedLoadGen];
+                        }
                         // Explicitly hide indicator AFTER image is set
-                        [self hideLoadingIndicator];
+                        [strongSelf hideLoadingIndicator];
                     } else {
                         // self.imageView.image = [UIImage imageNamed:@"gallery_failed.png"];
                         // self.isDisplayingPlaceholderOrErrorImage = YES; // Set flag when setting error image
-                        [self showErrorImage];
-                        [self clearExifDataView];
+                        [strongSelf showErrorImage];
+                        [strongSelf clearExifDataView];
                         // Explicitly hide indicator even on failure
-                        [self hideLoadingIndicator];
+                        [strongSelf hideLoadingIndicator];
                     }
                 });
             }];
@@ -858,11 +905,15 @@
         }
     }
     else if ([self.seafFile isKindOfClass:[SeafUploadFile class]]) {
+        SeafUploadFile *expectedFile = (SeafUploadFile *)self.seafFile;
         @weakify(self);
-        [((SeafUploadFile *)self.seafFile) getImageWithCompletion:^(UIImage *image) {
+        [expectedFile getImageWithCompletion:^(UIImage *image) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 @strongify(self);
                 if (!self) return;
+                if (![self isValidLoadGeneration:expectedLoadGen expectedFile:expectedFile expectedOoid:nil]) {
+                    return;
+                }
                 // Check if this view controller is still active and valid
                 if (!self.view.window) {
                     [self hideLoadingIndicator];
@@ -883,15 +934,35 @@
                     self.isDisplayingPlaceholderOrErrorImage = NO; // Ensure flag is cleared on success
 
                     // If we have the file path, get the data to display EXIF info and check for Motion Photo
+                    BOOL hasLocalUploadFile = (expectedFile.lpath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:expectedFile.lpath]);
+                    if (hasLocalUploadFile) {
+                        [self probeAndSetupAnimatedImageAtPath:expectedFile.lpath
+                                                      fileName:expectedFile.name
+                                              coverDisplaySize:image.size
+                                                  expectedFile:expectedFile
+                                                  expectedOoid:nil
+                                            expectedGeneration:expectedLoadGen];
+                    }
+
                     @weakify(self);
-                    [((SeafUploadFile *)self.seafFile) getDataForAssociatedAssetWithCompletion:^(NSData * _Nullable data, NSError * _Nullable error) {
+                    [expectedFile getDataForAssociatedAssetWithCompletion:^(NSData * _Nullable data, NSError * _Nullable error) {
                         dispatch_async(dispatch_get_main_queue(), ^{
                             @strongify(self);
                             if (!self) return;
+                            if (![self isValidLoadGeneration:expectedLoadGen expectedFile:expectedFile expectedOoid:nil]) {
+                                return;
+                            }
                             if (data) {
                                 [self displayExifData:data];
                                 // Check if this is a Motion Photo and setup player
                                 [self checkAndSetupMotionPhotoWithData:data];
+                                if (!hasLocalUploadFile && !self.isMotionPhoto) {
+                                    [self probeAndSetupAnimatedImageWithData:data
+                                                                    fileName:expectedFile.name
+                                                            coverDisplaySize:image.size
+                                                                expectedFile:expectedFile
+                                                          expectedGeneration:expectedLoadGen];
+                                }
                             } else {
                             }
                             // Explicitly hide indicator AFTER image is set
@@ -1575,6 +1646,7 @@
     }
 
     // Clear the main image view content
+    [self teardownAnimatedImagePlayer];
     self.imageView.image = nil;
     self.isDisplayingPlaceholderOrErrorImage = YES;
 
@@ -1898,6 +1970,7 @@
     if (_seafFile == seafFile) {
         return;
     }
+    [self teardownAnimatedImagePlayer];
     _seafFile = seafFile;
 
     if ([self.seafFile isKindOfClass:[SeafFile class]]) {
@@ -1925,7 +1998,10 @@
 // Add cleanup when the view is about to disappear
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    
+
+    self.animatedPlaybackSuspended = YES;
+    [self.animatedImagePlayer pause];
+
     if (self.activityIndicator) {
         [self cleanupAllLoadingIndicators];
     }
@@ -1947,6 +2023,11 @@
     
     // Clean up Live Photo player view
     [self removeLivePhotoPlayerView];
+    BOOL preservedDisplayedImage = (self.imageView.image != nil && !self.isDisplayingPlaceholderOrErrorImage && self.seafFile != nil);
+    [self teardownAnimatedImagePlayer];
+    if (preservedDisplayedImage) {
+        self.needsAnimatedReprobe = YES;
+    }
     self.isMotionPhoto = NO;
     self.pendingAutoPreview = NO;
     self.isCurrentVisiblePage = NO;
@@ -2018,7 +2099,8 @@
 
 // Release the memory of the loaded image
 - (void)releaseImageMemory {
-    
+    [self teardownAnimatedImagePlayer];
+
     // Clear the error placeholder view if it exists
     if (self.errorPlaceholderView) {
         [self.errorPlaceholderView removeFromSuperview];
@@ -2097,6 +2179,7 @@
 // Add to viewWillAppear to ensure images are loaded when coming into view
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    self.animatedPlaybackSuspended = NO;
 
     // Decide background based on the chrome owner's authoritative state when
     // available — the legacy nav-bar inspection only catches the tap-toggle
@@ -2170,6 +2253,8 @@
     } else if (self.imageView.image) {
         // Image already loaded — ensure layout is correct by reconfiguring
         [self configureForImage:self.imageView.image];
+        [self reprobeAnimatedImageIfNeeded];
+        [self updateAnimatedImagePlayback];
     }
     
     // Ensure Live Photo badge visibility is correct based on chrome state.
@@ -2663,6 +2748,9 @@
     } else {
         self.pendingAutoPreview = YES;
     }
+
+    [self reprobeAnimatedImageIfNeeded];
+    [self updateAnimatedImagePlayback];
 }
 
 - (void)didResignCurrentVisiblePage {
@@ -2672,6 +2760,209 @@
     if (self.livePhotoPlayerView && self.livePhotoPlayerView.isPlaying) {
         [self.livePhotoPlayerView stop];
     }
+
+    if (self.animatedImagePlayer) {
+        [self.animatedImagePlayer pause];
+    }
+}
+
+#pragma mark - Animated Image (GIF / APNG) Support
+
+- (BOOL)isValidLoadGeneration:(NSUInteger)expectedGen
+                 expectedFile:(id<SeafPreView>)expectedFile
+                 expectedOoid:(nullable NSString *)expectedOoid {
+    if (self.imageLoadGeneration != expectedGen) {
+        return NO;
+    }
+    if (self.seafFile != expectedFile) {
+        return NO;
+    }
+    if (expectedOoid != nil) {
+        if (![self.seafFile isKindOfClass:[SeafFile class]]) {
+            return NO;
+        }
+        NSString *currentOoid = ((SeafFile *)self.seafFile).ooid;
+        if (![currentOoid isEqualToString:expectedOoid]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+- (nullable NSString *)resolvedAnimatedImagePathForSeafFile:(SeafFile *)sFile {
+    if (sFile.mpath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:sFile.mpath]) {
+        return sFile.mpath;
+    }
+    if (sFile.ooid.length > 0) {
+        return [SeafStorage.sharedObject documentPath:sFile.ooid];
+    }
+    return nil;
+}
+
+- (void)probeAnimatedImageForCurrentFileWithCoverSize:(CGSize)coverDisplaySize
+                                   expectedGeneration:(NSUInteger)expectedGen {
+    if ([self.seafFile isKindOfClass:[SeafFile class]]) {
+        SeafFile *sFile = (SeafFile *)self.seafFile;
+        NSString *rawPath = [self resolvedAnimatedImagePathForSeafFile:sFile];
+        if (rawPath.length > 0) {
+            [self probeAndSetupAnimatedImageAtPath:rawPath
+                                          fileName:sFile.name
+                                  coverDisplaySize:coverDisplaySize
+                                      expectedFile:sFile
+                                      expectedOoid:sFile.ooid
+                                expectedGeneration:expectedGen];
+        }
+    } else if ([self.seafFile isKindOfClass:[SeafUploadFile class]]) {
+        SeafUploadFile *uFile = (SeafUploadFile *)self.seafFile;
+        BOOL hasLocalUploadFile = (uFile.lpath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:uFile.lpath]);
+        if (hasLocalUploadFile) {
+            [self probeAndSetupAnimatedImageAtPath:uFile.lpath
+                                          fileName:uFile.name
+                                  coverDisplaySize:coverDisplaySize
+                                      expectedFile:uFile
+                                      expectedOoid:nil
+                                expectedGeneration:expectedGen];
+        } else {
+            __weak typeof(self) weakSelf = self;
+            [uFile getDataForAssociatedAssetWithCompletion:^(NSData * _Nullable data, NSError * _Nullable error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (!strongSelf || !data) return;
+                    if (![strongSelf isValidLoadGeneration:expectedGen expectedFile:uFile expectedOoid:nil]) return;
+                    if (strongSelf.isMotionPhoto) return;
+                    [strongSelf probeAndSetupAnimatedImageWithData:data
+                                                          fileName:uFile.name
+                                                  coverDisplaySize:coverDisplaySize
+                                                      expectedFile:uFile
+                                                expectedGeneration:expectedGen];
+                });
+            }];
+        }
+    }
+}
+
+- (void)reprobeAnimatedImageIfNeeded {
+    if (!self.needsAnimatedReprobe) return;
+    if (self.animatedImagePlayer || self.isMotionPhoto || self.isDisplayingPlaceholderOrErrorImage) return;
+    if (!self.imageView.image || !self.seafFile) return;
+
+    self.needsAnimatedReprobe = NO;
+    [self probeAnimatedImageForCurrentFileWithCoverSize:self.imageView.image.size
+                                     expectedGeneration:self.imageLoadGeneration];
+}
+
+- (void)teardownAnimatedImagePlayer {
+    self.imageLoadGeneration++;
+    self.needsAnimatedReprobe = NO;
+    if (self.animatedImagePlayer) {
+        [self.animatedImagePlayer invalidate];
+        self.animatedImagePlayer = nil;
+    }
+}
+
+- (void)handleAppDidEnterBackground:(NSNotification *)notification {
+    self.isAppInBackground = YES;
+    [self.animatedImagePlayer pause];
+}
+
+- (void)handleAppWillEnterForeground:(NSNotification *)notification {
+    self.isAppInBackground = NO;
+    [self updateAnimatedImagePlayback];
+}
+
+- (void)handleAnimatedImagesSettingChanged:(NSNotification *)notification {
+    [self updateAnimatedImagePlayback];
+}
+
+- (void)updateAnimatedImagePlayback {
+    if (!self.animatedImagePlayer) {
+        return;
+    }
+    if (self.isCurrentVisiblePage && !self.animatedPlaybackSuspended && !self.isAppInBackground
+        && [SeafAnimatedImagePlayer isSystemAutoPlayEnabled]) {
+        [self.animatedImagePlayer start];
+    } else {
+        [self.animatedImagePlayer pause];
+    }
+}
+
+- (void)probeAndSetupAnimatedImageAtPath:(NSString *)path
+                                fileName:(NSString *)fileName
+                        coverDisplaySize:(CGSize)coverDisplaySize
+                            expectedFile:(id<SeafPreView>)expectedFile
+                            expectedOoid:(nullable NSString *)expectedOoid
+                      expectedGeneration:(NSUInteger)expectedGen {
+    NSURL *fileURL = [NSURL fileURLWithPath:path];
+    __weak typeof(self) weakSelf = self;
+    [SeafAnimatedImagePlayer probeAnimatableAtURL:fileURL
+                                         fileName:fileName
+                                 coverDisplaySize:coverDisplaySize
+                                       completion:^(SeafAnimatedImageMetadata * _Nullable metadata) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !metadata) return;
+        if (![strongSelf isValidLoadGeneration:expectedGen expectedFile:expectedFile expectedOoid:expectedOoid]) return;
+        [strongSelf configureAnimatedPlayerWithFileURL:fileURL
+                                                  data:nil
+                                              metadata:metadata
+                                      coverDisplaySize:coverDisplaySize];
+    }];
+}
+
+- (void)probeAndSetupAnimatedImageWithData:(NSData *)data
+                                  fileName:(NSString *)fileName
+                          coverDisplaySize:(CGSize)coverDisplaySize
+                              expectedFile:(id<SeafPreView>)expectedFile
+                        expectedGeneration:(NSUInteger)expectedGen {
+    __weak typeof(self) weakSelf = self;
+    [SeafAnimatedImagePlayer probeAnimatableWithData:data
+                                          fileName:fileName
+                                  coverDisplaySize:coverDisplaySize
+                                        completion:^(SeafAnimatedImageMetadata * _Nullable metadata) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !metadata) return;
+        if (![strongSelf isValidLoadGeneration:expectedGen expectedFile:expectedFile expectedOoid:nil]) return;
+        [strongSelf configureAnimatedPlayerWithFileURL:nil
+                                                  data:data
+                                              metadata:metadata
+                                      coverDisplaySize:coverDisplaySize];
+    }];
+}
+
+- (void)configureAnimatedPlayerWithFileURL:(nullable NSURL *)fileURL
+                                      data:(nullable NSData *)data
+                                  metadata:(SeafAnimatedImageMetadata *)metadata
+                          coverDisplaySize:(CGSize)coverDisplaySize {
+    if (self.animatedImagePlayer) {
+        [self.animatedImagePlayer invalidate];
+        self.animatedImagePlayer = nil;
+    }
+
+    if (metadata.alphaCoverImage) {
+        self.imageView.image = metadata.alphaCoverImage;
+        metadata.alphaCoverImage = nil;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    void (^frameHandler)(UIImage *frame) = ^(UIImage *frame) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !frame) return;
+        strongSelf.imageView.image = frame;
+    };
+
+    SeafAnimatedImagePlayer *player = nil;
+    if (fileURL) {
+        player = [[SeafAnimatedImagePlayer alloc] initWithFileURL:fileURL
+                                                         metadata:metadata
+                                                 coverDisplaySize:coverDisplaySize
+                                                     frameHandler:frameHandler];
+    } else if (data) {
+        player = [[SeafAnimatedImagePlayer alloc] initWithData:data
+                                                      metadata:metadata
+                                              coverDisplaySize:coverDisplaySize
+                                                  frameHandler:frameHandler];
+    }
+    self.animatedImagePlayer = player;
+    [self updateAnimatedImagePlayback];
 }
 
 @end

@@ -169,6 +169,9 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
             file.oid = cacheOid;
         }
     }
+    if ([Utils isAPNGFile:file.name]) {
+        return [self thumbForFile:file];
+    }
     if ([Utils isServerThumbFile:file.name]) {
         if (![file.connection isEncrypted:file.repoId]) {
             if (!file.isDeleted) {
@@ -213,6 +216,11 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
 }
 
 - (UIImage *)thumbForFile:(SeafFile *)file {
+    BOOL localAPNG = [Utils isAPNGFile:file.name];
+    if (localAPNG) {
+        if (file.isDeleted) return nil;
+        if ([file.connection isEncrypted:file.repoId] && ![file.connection isDecrypted:file.repoId]) return nil;
+    }
     NSString *thumbpath = [self thumbCachePathForFile:file];
 
     UIImage *thumb = [SeafCacheManager.sharedManager getThumbFromCache:thumbpath];
@@ -233,6 +241,10 @@ static BOOL SeafServerCannotThumbFile(SeafFile *file)
                 Debug(@"Failed to delete corrupted thumbnail at path %@: %@", thumbpath, error);
             }
         }
+    }
+    // Backfill files downloaded before local APNG thumbnails were supported.
+    if (!thumb && localAPNG) {
+        [self generateAPNGThumbnailForFile:file];
     }
     return thumb;
 }

@@ -82,6 +82,9 @@ typedef void (^CustomInputViewPresenterBlock)(NSString *title, NSString *placeho
 /// Check if a filename indicates an image file.
 + (BOOL)isImageFile:(NSString *)name;
 
+/// Explicit .apng extension. Animated .png files still use the PNG thumbnail API.
++ (BOOL)isAPNGFile:(NSString *)name;
+
 /// Check if a filename indicates a video file.
 + (BOOL)isVideoFile:(NSString *)name;
 
@@ -103,7 +106,7 @@ typedef void (^CustomInputViewPresenterBlock)(NSString *title, NSString *placeho
 // and xmind. These sets are deliberately wider than isImageFile / isVideoFile,
 // which also decide what opens in the photo gallery or the video player.
 
-/// Images the server can thumbnail: the isImageFile set plus webp/avif/jfif/psd/psb/svg.
+/// Gallery images except .apng, plus webp/avif/jfif/psd/psb/svg.
 /// Do not use for the gallery: avif needs iOS 16 and psd/svg cannot be decoded locally.
 + (BOOL)isServerThumbImageFile:(NSString *)name;
 /// Videos thumbnail-server can frame: the isVideoFile set plus webm/ogv, which AVPlayer cannot play.

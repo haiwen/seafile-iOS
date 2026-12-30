@@ -324,7 +324,7 @@ static CustomInputViewPresenterBlock _sharedCustomInputPresenter = nil;
 
 + (BOOL)isImageFile:(NSString *)name
 {
-    static NSString *imgexts[] = {@"tif", @"tiff", @"jpg", @"jpeg", @"gif", @"png", @"bmp", @"ico", @"heic", @"heif", nil};
+    static NSString *imgexts[] = {@"tif", @"tiff", @"jpg", @"jpeg", @"gif", @"png", @"apng", @"bmp", @"ico", @"heic", @"heif", nil};
     NSString *ext = name.pathExtension.lowercaseString;
     return [Utils isExt:ext In:imgexts];
 }
@@ -362,12 +362,16 @@ static CustomInputViewPresenterBlock _sharedCustomInputPresenter = nil;
 
 #pragma mark - Server-thumbnail file types
 // Mirrors thumbnail-server's PREVIEW_FILEEXT (IMAGE/SVG/PDF/EPUB/VIDEO/XMIND/SEADOC)
-// and seahub's generate_thumbnail. heif stays only in isImageFile for the gallery;
-// thumbnail-server does not list it and answers 400.
+// and seahub's generate_thumbnail. Explicit .apng files get a local first-frame thumbnail.
+
++ (BOOL)isAPNGFile:(NSString *)name
+{
+    return [name.pathExtension.lowercaseString isEqualToString:@"apng"];
+}
 
 + (BOOL)isServerThumbImageFile:(NSString *)name
 {
-    if ([Utils isImageFile:name]) return YES;
+    if ([Utils isImageFile:name]) return ![Utils isAPNGFile:name];
     static NSString *extra[] = {@"webp", @"avif", @"jfif", @"psd", @"psb", @"svg", nil};
     return [Utils isExt:name.pathExtension.lowercaseString In:extra];
 }
@@ -1049,7 +1053,7 @@ static NSError *SeafHTTPResponseError(NSError *error)
     // xmind thumbs are landscape mind-map images, not pages.
     if ([Utils isXmindFile:fileName]) return SeafThumbPreviewStyleMedia;
     if ([Utils isServerThumbDocumentFile:fileName]) return SeafThumbPreviewStyleDocument;
-    if ([Utils isServerThumbImageFile:fileName] || [Utils isServerThumbVideoFile:fileName]) return SeafThumbPreviewStyleMedia;
+    if ([Utils isImageFile:fileName] || [Utils isServerThumbImageFile:fileName] || [Utils isServerThumbVideoFile:fileName]) return SeafThumbPreviewStyleMedia;
     return SeafThumbPreviewStyleIcon;
 }
 

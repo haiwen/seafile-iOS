@@ -210,7 +210,11 @@
     if (indexer && ooid.length > 0 && self.connection && self.repoId.length > 0 && self.path.length > 0) {
         [indexer fp_noteDownloadedFileOfRepo:self.repoId path:self.path oid:ooid size:(long long)self.filesize connection:self.connection];
     }
-    [[SeafCacheManager sharedManager] saveThumbFromEncrypetedFile:self];
+    if ([Utils isAPNGFile:self.name]) {
+        [[SeafCacheManager sharedManager] generateAPNGThumbnailForFile:self];
+    } else {
+        [[SeafCacheManager sharedManager] saveThumbFromEncrypetedFile:self];
+    }
     [self downloadComplete:updated];
 }
 
