@@ -1,21 +1,19 @@
 //
-//  SeafShareBaseListViewController.m
-//  SeafShare
+//  SeafUploadDestinationBaseListViewController.m
+//  seafilePro
 //
-//  Common infrastructure for Recent / Starred destination-picker tabs.
-//  Subclasses override the hook methods to supply data and cell content.
+//  Common infrastructure for Recent / Starred upload destination picker tabs.
 //
 
-#import "SeafShareBaseListViewController.h"
-#import "SeafShareDestCell.h"
+#import "SeafUploadDestinationBaseListViewController.h"
+#import "SeafUploadDestinationCell.h"
 #import "SeafTheme.h"
 #import "Constants.h"
 
-NSString * const kShareDestCellId = @"SeafShareDestCell";
+NSString * const kUploadDestCellId = @"SeafUploadDestinationCell";
 
-@interface SeafShareBaseListViewController ()
+@interface SeafUploadDestinationBaseListViewController ()
 
-// Redeclare readwrite so the base class can initialise the views.
 @property (nonatomic, strong, readwrite) SeafConnection *connection;
 @property (nonatomic, strong, readwrite) UITableView *tableView;
 @property (nonatomic, strong, readwrite) UILabel *emptyLabel;
@@ -23,7 +21,7 @@ NSString * const kShareDestCellId = @"SeafShareDestCell";
 
 @end
 
-@implementation SeafShareBaseListViewController
+@implementation SeafUploadDestinationBaseListViewController
 
 #pragma mark - Init
 
@@ -55,9 +53,6 @@ NSString * const kShareDestCellId = @"SeafShareDestCell";
     self.tableView.delegate = self;
     self.tableView.dataSource = self;
     self.tableView.separatorStyle = UITableViewCellSeparatorStyleSingleLine;
-    // TableView *is* the card (inset by SEAF_CARD_HORIZONTAL_PADDING like Libraries'
-    // SeafCell.cellBackgroundView). Separator / margins are card-relative, so subtract
-    // that padding from the cell-edge metrics used by Libraries.
     self.tableView.separatorInset = UIEdgeInsetsMake(0,
                                                      SEAF_SEPARATOR_LEFT_INSET - SEAF_CARD_HORIZONTAL_PADDING,
                                                      0,
@@ -68,19 +63,16 @@ NSString * const kShareDestCellId = @"SeafShareDestCell";
                                                     0,
                                                     15.0 - SEAF_CARD_HORIZONTAL_PADDING);
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    // Match SeafCell.xib estimated height.
     self.tableView.estimatedRowHeight = 68;
 
     self.tableView.backgroundColor = [SeafTheme primarySurface];
     self.tableView.layer.cornerRadius = 16.0;
     self.tableView.layer.masksToBounds = YES;
 
-    [self.tableView registerClass:[SeafShareDestCell class] forCellReuseIdentifier:kShareDestCellId];
+    [self.tableView registerClass:[SeafUploadDestinationCell class] forCellReuseIdentifier:kUploadDestCellId];
     [self.view addSubview:self.tableView];
 
     [NSLayoutConstraint activateConstraints:@[
-        // Top matches left/right (SEAF_CARD_HORIZONTAL_PADDING). Parent contentContainer
-        // is flush under the tabs so Libraries headers can stay truly centered.
         [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:SEAF_CARD_HORIZONTAL_PADDING],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:SEAF_CARD_HORIZONTAL_PADDING],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-SEAF_CARD_HORIZONTAL_PADDING],
@@ -172,9 +164,8 @@ NSString * const kShareDestCellId = @"SeafShareDestCell";
     return nil;
 }
 
-/// Subclasses MUST override this method to provide cell content.
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    return [tableView dequeueReusableCellWithIdentifier:kShareDestCellId forIndexPath:indexPath];
+    return [tableView dequeueReusableCellWithIdentifier:kUploadDestCellId forIndexPath:indexPath];
 }
 
 @end

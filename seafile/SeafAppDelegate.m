@@ -29,6 +29,8 @@
 #import "SeafFPIndexer.h"
 #import "SeafPhotoGalleryViewController.h"
 #import "SeafVideoPlayerViewController.h"
+#import "SeafUploadDestinationViewController.h"
+#import "SeafUploadFileModel.h"
 
 @interface SeafAppDelegate () <UITabBarControllerDelegate, CLLocationManagerDelegate, WXApiDelegate>
 
@@ -245,34 +247,254 @@
     return true;
 }
 
-// Processes the file URL for uploading by copying it to a designated upload directory.
-- (void)handleUploadPathWithUrl:(NSURL*)url {
-    NSDate *modificationDate = nil;
-    [url getResourceValue:&modificationDate forKey:NSURLContentModificationDateKey error:nil];
-
-    NSDate *creationDate = nil;
-    [url getResourceValue:&creationDate forKey:NSURLCreationDateKey error:nil];
-    NSDate *modDate = modificationDate ?: creationDate;
-
-    NSString *uploadDir = [[SeafGlobal sharedObject].connection uniqueUploadDir];
-    NSURL *to = [NSURL fileURLWithPath:[uploadDir stringByAppendingPathComponent:url.lastPathComponent]];
-    BOOL ret = [Utils checkMakeDir:uploadDir];
-    if (!ret) return;
-    ret = [Utils copyFile:url to:to];
-    if (ret) {
-        [self uploadFile:to.path lastModified:modDate];
+// Copies an external (possibly security-scoped / File Provider) file URL into uploadDir.
++ (nullable NSString *)copyExternalFileURL:(NSURL *)url
+                               toUploadDir:(NSString *)uploadDir
+                              lastModified:(NSDate * _Nullable * _Nullable)outModDate
+                                     error:(NSError * _Nullable * _Nullable)outError
+{
+    if (!url || !url.isFileURL || uploadDir.length == 0) {
+        return nil;
     }
+
+    BOOL accessed = [url startAccessingSecurityScopedResource];
+    __block NSString *copiedPath = nil;
+    __block NSDate *modDate = nil;
+    __block NSError *copyError = nil;
+    NSError *coordError = nil;
+
+    @try {
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        [coordinator coordinateReadingItemAtURL:url
+                                        options:NSFileCoordinatorReadingWithoutChanges
+                                          error:&coordError
+                                     byAccessor:^(NSURL * _Nonnull newURL) {
+            NSDate *modificationDate = nil;
+            [newURL getResourceValue:&modificationDate forKey:NSURLContentModificationDateKey error:nil];
+
+            NSDate *creationDate = nil;
+            [newURL getResourceValue:&creationDate forKey:NSURLCreationDateKey error:nil];
+            modDate = modificationDate ?: creationDate;
+
+            if (![Utils checkMakeDir:uploadDir]) {
+                return;
+            }
+            NSString *fileName = newURL.lastPathComponent.length > 0 ? newURL.lastPathComponent : @"file";
+            NSURL *to = [NSURL fileURLWithPath:[uploadDir stringByAppendingPathComponent:fileName]];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            [fm removeItemAtURL:to error:nil];
+            NSError *fmError = nil;
+            if ([fm copyItemAtURL:newURL toURL:to error:&fmError]) {
+                copiedPath = to.path;
+            } else {
+                copyError = fmError;
+                Warning("[OpenIn] Failed to copy external file %@ to %@: %@", newURL.lastPathComponent, to.lastPathComponent, fmError);
+            }
+        }];
+    } @finally {
+        if (accessed) {
+            [url stopAccessingSecurityScopedResource];
+        }
+    }
+
+    if (!copiedPath) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray *contents = [fm contentsOfDirectoryAtPath:uploadDir error:nil];
+        if (contents && contents.count == 0) {
+            [fm removeItemAtPath:uploadDir error:nil];
+        }
+        if (outError) {
+            *outError = coordError ?: copyError;
+        }
+        return nil;
+    }
+
+    if (outModDate) {
+        *outModDate = modDate;
+    }
+    return copiedPath;
 }
 
-// Upload the specified file to the connected Seafile server.
+// Processes the file URL for uploading by copying it to a designated upload directory.
+// Uses security-scoped access + NSFileCoordinator so Files app "Open With" URLs
+// (Downloads, iCloud Drive, third-party File Providers) can be read safely.
+- (void)handleUploadPathWithUrl:(NSURL *)url {
+    SeafConnection *conn = [SeafGlobal sharedObject].connection;
+    if (!conn || !url || !url.isFileURL) {
+        Warning("[OpenIn] Cannot import external file: conn=%d isFileURL=%d", conn != nil, url.isFileURL);
+        return;
+    }
+
+    NSString *uploadDir = [conn uniqueUploadDir];
+    BOOL accessed = [url startAccessingSecurityScopedResource];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDate *modDate = nil;
+        NSError *error = nil;
+        NSString *copiedPath = nil;
+        @try {
+            copiedPath = [SeafAppDelegate copyExternalFileURL:url
+                                                  toUploadDir:uploadDir
+                                                 lastModified:&modDate
+                                                        error:&error];
+        } @finally {
+            if (accessed) {
+                [url stopAccessingSecurityScopedResource];
+            }
+        }
+
+        if (copiedPath.length > 0) {
+            [weakSelf uploadFile:copiedPath lastModified:modDate];
+        } else {
+            Warning("[OpenIn] Failed to import external file %@: %@", url.lastPathComponent, error);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                UIViewController *presenter = [strongSelf topViewController] ?: strongSelf.window.rootViewController;
+                if (presenter) {
+                    NSString *title = NSLocalizedString(@"Failed to upload file", @"Seafile");
+                    [Utils alertWithTitle:title message:nil handler:nil from:presenter];
+                }
+            });
+        }
+    });
+}
+
+// Present the shared non-fullscreen upload destination sheet for an externally imported file.
 - (void)uploadFile:(NSString *)path lastModified:(NSDate *)modDate
 {
-    [[self masterNavController:TABBED_SEAFILE] popToRootViewControllerAnimated:NO];
-    SeafUploadFile *file = [[SeafUploadFile alloc] initWithPath:path];
-    if (modDate) {
-        file.lastModified = modDate;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SeafConnection *conn = [SeafGlobal sharedObject].connection;
+        if (!conn) {
+            [self removeTemporaryImportFileAtPath:path];
+            return;
+        }
+
+        SeafUploadFile *ufile = [[SeafUploadFile alloc] initWithPath:path];
+        if (modDate) {
+            ufile.lastModified = modDate;
+        }
+
+        NSDictionary *lastPath = [SeafUploadDestinationViewController lastUsedPathInfoForAccount:conn.accountIdentifier];
+        NSString *repoId = lastPath[@"repoId"];
+        NSString *rememberedPath = lastPath[@"path"];
+
+        SeafUploadDestinationViewController *destVC = [[SeafUploadDestinationViewController alloc] initWithConnection:conn
+                                                                                                               repoId:repoId
+                                                                                                                 path:rememberedPath];
+        destVC.leftButtonStyle = SeafUploadDestinationLeftButtonStyleClose;
+
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:destVC];
+        [SeafUploadDestinationViewController applyOpaqueNavigationBarAppearanceToNavigationController:nav];
+        nav.modalPresentationStyle = UIModalPresentationPageSheet;
+        nav.modalInPresentation = YES;
+
+        __weak typeof(self) weakSelf = self;
+        __weak typeof(nav) weakNav = nav;
+        __block BOOL isConfirming = NO;
+        destVC.onCancel = ^(SeafUploadDestinationViewController *vc) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            __strong typeof(weakNav) strongNav = weakNav;
+            [strongNav dismissViewControllerAnimated:YES completion:^{
+                [strongSelf removeTemporaryImportFileAtPath:path];
+            }];
+        };
+
+        destVC.onConfirmDirectory = ^(SeafUploadDestinationViewController *vc, SeafDir *targetDir) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            __strong typeof(weakNav) strongNav = weakNav;
+            if (!strongSelf || !strongNav || isConfirming) return;
+            isConfirming = YES;
+            [strongSelf confirmAndUploadExternalFile:ufile
+                                               toDir:targetDir
+                                       inSheetNavVC:strongNav
+                                         presenterVC:vc
+                                   onCancelOverwrite:^{
+                isConfirming = NO;
+            }];
+        };
+
+        UIViewController *presenter = [self topViewController] ?: self.window.rootViewController;
+        if (!presenter) {
+            [self removeTemporaryImportFileAtPath:path];
+            return;
+        }
+        [presenter presentViewController:nav animated:YES completion:nil];
+    });
+}
+
+- (void)confirmAndUploadExternalFile:(SeafUploadFile *)ufile
+                               toDir:(SeafDir *)targetDir
+                       inSheetNavVC:(UINavigationController *)nav
+                         presenterVC:(UIViewController *)presenterVC
+                   onCancelOverwrite:(void (^)(void))onCancelOverwrite
+{
+    __weak typeof(self) weakSelf = self;
+    __weak typeof(nav) weakNav = nav;
+    __weak typeof(presenterVC) weakPresenter = presenterVC;
+
+    void (^proceedBlock)(void) = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        __strong typeof(weakNav) strongNav = weakNav;
+        __strong typeof(weakPresenter) strongPresenter = weakPresenter;
+        if (!strongSelf || !strongNav) return;
+
+        if ([targetDir nameExist:ufile.name]) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:STR_12
+                                                                           message:ufile.name
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Overwrite", @"Seafile")
+                                                      style:UIAlertActionStyleDestructive
+                                                    handler:^(UIAlertAction *action) {
+                [strongSelf dismissSheet:strongNav andStartUpload:ufile toDir:targetDir overwrite:YES];
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"No", @"Seafile")
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction *action) {
+                [strongSelf dismissSheet:strongNav andStartUpload:ufile toDir:targetDir overwrite:NO];
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", @"Seafile")
+                                                      style:UIAlertActionStyleCancel
+                                                    handler:^(UIAlertAction *action) {
+                if (onCancelOverwrite) onCancelOverwrite();
+            }]];
+            UIViewController *alertHost = strongPresenter ?: strongNav;
+            [alertHost presentViewController:alert animated:YES completion:nil];
+        } else {
+            [strongSelf dismissSheet:strongNav andStartUpload:ufile toDir:targetDir overwrite:NO];
+        }
+    };
+
+    [targetDir loadContentSuccess:^(SeafDir *loadedDir) {
+        dispatch_async(dispatch_get_main_queue(), proceedBlock);
+    } failure:^(SeafDir *failedDir, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), proceedBlock);
+    }];
+}
+
+- (void)dismissSheet:(UINavigationController *)nav
+      andStartUpload:(SeafUploadFile *)ufile
+               toDir:(SeafDir *)targetDir
+           overwrite:(BOOL)overwrite
+{
+    [nav dismissViewControllerAnimated:YES completion:^{
+        [SVProgressHUD showInfoWithStatus:[NSString stringWithFormat:NSLocalizedString(@"%@, uploading", @"Seafile"), ufile.name]];
+        ufile.model.overwrite = overwrite;
+        [targetDir addUploadFile:ufile];
+        [SeafDataTaskManager.sharedObject addUploadTask:ufile];
+    }];
+}
+
+- (void)removeTemporaryImportFileAtPath:(NSString *)path
+{
+    if (path.length == 0) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:path error:nil];
+    NSString *parentDir = [path stringByDeletingLastPathComponent];
+    NSArray *contents = [fm contentsOfDirectoryAtPath:parentDir error:nil];
+    if (contents && contents.count == 0) {
+        [fm removeItemAtPath:parentDir error:nil];
     }
-    [self.fileVC uploadFile:file];
 }
 
 // Generic method to handle different URL schemes with appropriate actions.

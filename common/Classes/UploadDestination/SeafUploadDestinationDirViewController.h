@@ -1,18 +1,17 @@
 //
-//  SeafShareDirViewController.h
+//  SeafUploadDestinationDirViewController.h
 //  seafilePro
 //
-//  Created by three on 2018/8/2.
-//  Copyright © 2018年 Seafile. All rights reserved.
+//  Directory browser used inside SeafUploadDestinationViewController.
 //
 
 #import <UIKit/UIKit.h>
 @class SeafDir;
 
-@interface SeafShareDirViewController : UIViewController
+@interface SeafUploadDestinationDirViewController : UIViewController
 
 /// When YES, hides the toolbar OK button and new-folder button.
-/// The parent container (SeafShareDestinationViewController) manages those.
+/// The parent container (SeafUploadDestinationViewController) manages those.
 @property (nonatomic, assign) BOOL browseOnly;
 
 /// When YES, uses SeafCell / SeafDirCell with card-style list UI,

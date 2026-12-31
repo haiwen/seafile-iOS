@@ -76,7 +76,7 @@ static inline UIEdgeInsets SeafAccountSeparatorInset(void) {
     if (accountCount == 0) {
         [self showNoAccountsAlert];
     } else {
-        NSDictionary *lastPath = [SeafShareDestinationViewController lastUsedPathInfo];
+        NSDictionary *lastPath = [SeafUploadDestinationViewController lastUsedPathInfo];
         SeafConnection *lastConn = lastPath ? [self connectionForAccountIdentifier:lastPath[@"account"]] : nil;
         SeafConnection *autoConn = lastConn;
         if (!autoConn && accountCount == 1) {
@@ -316,8 +316,8 @@ static inline UIEdgeInsets SeafAccountSeparatorInset(void) {
         NSString *repoId = nil;
         NSString *path = nil;
         if (restoreLastPath) {
-            NSDictionary *lastPath = [SeafShareDestinationViewController lastUsedPathInfo];
-            if (lastPath && [lastPath[@"account"] isEqualToString:conn.accountIdentifier]) {
+            NSDictionary *lastPath = [SeafUploadDestinationViewController lastUsedPathInfoForAccount:conn.accountIdentifier];
+            if (lastPath) {
                 repoId = lastPath[@"repoId"];
                 path = lastPath[@"path"];
             }

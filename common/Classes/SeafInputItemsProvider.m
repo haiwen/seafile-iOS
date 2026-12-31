@@ -22,6 +22,8 @@
 @property (nonatomic, strong) NSArray *pendingProviders;  // All item providers to process
 @property (nonatomic, assign) NSInteger currentIndex;      // Current processing index
 @property (nonatomic, copy) NSString *lastErrorMessage;    // Last error message from failed items
+@property (nonatomic, assign) NSInteger failedRealItemCount; // Failed non-URL items
+@property (nonatomic, assign) NSInteger skippedWebURLCount;  // Silently skipped http(s)/non-file URLs
 
 @end
 
@@ -37,11 +39,23 @@
 }
 
 + (void)loadInputs:(NSExtensionContext *)extensionContext complete:(CompleteBlock)block {
+    NSMutableArray<NSItemProvider *> *allProviders = [NSMutableArray array];
+    for (NSExtensionItem *item in extensionContext.inputItems) {
+        for (NSItemProvider *itemProvider in item.attachments) {
+            [allProviders addObject:itemProvider];
+        }
+    }
+    [self loadItemProviders:allProviders complete:block];
+}
+
++ (void)loadItemProviders:(NSArray<NSItemProvider *> *)itemProviders complete:(CompleteBlock)block {
     SeafInputItemsProvider *provider = [[SeafInputItemsProvider alloc] init];
 
     [provider.ufiles removeAllObjects];
     provider.completeBlock = block;
-        
+    provider.failedRealItemCount = 0;
+    provider.skippedWebURLCount = 0;
+
     NSString *tmpdir = [SeafStorage uniqueDirUnder:SeafStorage.sharedObject.tempDir];
     if (![Utils checkMakeDir:tmpdir]) {
         Warning("Failed to create temp dir.");
@@ -49,20 +63,14 @@
         return;
     }
     provider.tmpdir = tmpdir;
-    
-    // Collect all item providers for serial processing
-    NSMutableArray *allProviders = [NSMutableArray array];
-    for (NSExtensionItem *item in extensionContext.inputItems) {
-        for (NSItemProvider *itemProvider in item.attachments) {
-            [allProviders addObject:itemProvider];
-        }
-    }
-    
-    provider.pendingProviders = allProviders;
+
+    provider.pendingProviders = [itemProviders copy] ?: @[];
     provider.currentIndex = 0;
-    
-    Debug("Total items to process: %lu", (unsigned long)allProviders.count);
-    
+
+    Debug("[InputProvider] bundle=%@ total=%lu",
+          NSBundle.mainBundle.bundleIdentifier ?: @"",
+          (unsigned long)provider.pendingProviders.count);
+
     // Start serial processing
     [provider processNextItem];
 }
@@ -75,21 +83,30 @@
     if (self.currentIndex >= self.pendingProviders.count) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.ufiles.count > 0) {
-                // At least one file was processed successfully
-                Debug("Completed: %lu items processed successfully", (unsigned long)self.ufiles.count);
-                self.completeBlock(true, self.ufiles, @"");
+                Debug("[InputProvider] done loaded=%lu failedReal=%ld skippedWebURL=%ld",
+                      (unsigned long)self.ufiles.count,
+                      (long)self.failedRealItemCount,
+                      (long)self.skippedWebURLCount);
+                NSString *partialMsg = (self.failedRealItemCount > 0)
+                    ? NSLocalizedString(@"Some files could not be loaded", @"Seafile")
+                    : @"";
+                self.completeBlock(true, self.ufiles, partialMsg);
             } else {
-                // No files were processed successfully
-                Warning("Failed: no items were processed successfully");
+                Warning("[InputProvider] failed all items failedReal=%ld skippedWebURL=%ld",
+                        (long)self.failedRealItemCount,
+                        (long)self.skippedWebURLCount);
                 NSString *errorMsg = self.lastErrorMessage ?: @"Failed to load file";
                 self.completeBlock(false, nil, errorMsg);
             }
         });
         return;
     }
-    
+
     NSItemProvider *itemProvider = self.pendingProviders[self.currentIndex];
-    Debug("Processing item %ld/%lu: %@ registered=%@", (long)(self.currentIndex + 1), (unsigned long)self.pendingProviders.count, itemProvider, itemProvider.registeredTypeIdentifiers);
+    Debug("[InputProvider] item %ld/%lu types=%@",
+          (long)(self.currentIndex + 1),
+          (unsigned long)self.pendingProviders.count,
+          itemProvider.registeredTypeIdentifiers);
 
     // Advance to the next item regardless of this item's result.
     // dispatch_async avoids stack growth when many items are shared at once.
@@ -100,15 +117,39 @@
         });
     };
 
+    // Priority 1: Static images (keeps EXIF / GPS / Format export options, issue #555).
     if ([self isStillImageProvider:itemProvider]) {
-        // Photos hands us a file already exported per the share sheet's Format /
-        // Location options. Ask for that concrete image type so the exported file
-        // keeps its EXIF / GPS. The generic public.url / public.item load below
-        // returns a file without the image property dictionary (issue #555).
+        Debug("[InputProvider] item %ld branch=image", (long)(self.currentIndex + 1));
         [self loadImageItem:itemProvider handler:advance];
-    } else {
-        [self loadLegacyItem:itemProvider handler:advance];
+        return;
     }
+
+    // Priority 2: Local file URL (videos, Live Photo video parts, Files app, file-backed PDFs).
+    if ([itemProvider hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier]) {
+        Debug("[InputProvider] item %ld branch=file-url", (long)(self.currentIndex + 1));
+        [self loadFileURLItem:itemProvider handler:advance];
+        return;
+    }
+
+    // Priority 3: Concrete file UTIs without public.file-url (e.g. Safari online PDF, Office docs).
+    NSString *concreteTypeId = [self preferredConcreteFileTypeIdentifierForProvider:itemProvider];
+    if (concreteTypeId.length > 0) {
+        Debug("[InputProvider] item %ld branch=concrete-file type=%@", (long)(self.currentIndex + 1), concreteTypeId);
+        [self loadConcreteFileItem:itemProvider typeIdentifier:concreteTypeId handler:advance];
+        return;
+    }
+
+    // Priority 4: Pure web URL (e.g. accompanying page link from Safari) — skip silently.
+    if ([self isPureWebURLProvider:itemProvider]) {
+        self.skippedWebURLCount++;
+        Debug("[InputProvider] item %ld branch=skip-web-url", (long)(self.currentIndex + 1));
+        advance(NO);
+        return;
+    }
+
+    // Priority 5: Legacy fallback (plain text, UIImage-only, misc items).
+    Debug("[InputProvider] item %ld branch=legacy", (long)(self.currentIndex + 1));
+    [self loadLegacyItem:itemProvider handler:advance];
 }
 
 #pragma mark - Still images (issue #555)
@@ -206,35 +247,219 @@
     }];
 }
 
+#pragma mark - File URL & Concrete file UTIs
+
+/// Returns the preferred concrete file UTI (excluding URLs, plain text, and plists),
+/// prioritizing com.adobe.pdf first so Safari PDF + URL attachments upload the actual PDF.
+- (nullable NSString *)preferredConcreteFileTypeIdentifierForProvider:(NSItemProvider *)itemProvider {
+    NSString *firstConcrete = nil;
+    for (NSString *typeId in itemProvider.registeredTypeIdentifiers) {
+        if ([typeId isEqualToString:@"public.url"] ||
+            [typeId isEqualToString:UTTypeURL.identifier] ||
+            [typeId isEqualToString:UTTypeFileURL.identifier] ||
+            [typeId isEqualToString:@"com.apple.property-list"]) {
+            continue;
+        }
+        UTType *type = [UTType typeWithIdentifier:typeId];
+        if (!type) continue;
+        if ([type conformsToType:UTTypeURL] ||
+            [type conformsToType:UTTypePlainText] ||
+            [type conformsToType:UTTypeText]) {
+            continue;
+        }
+        if ([type conformsToType:UTTypePDF]) {
+            return typeId;
+        }
+        if (!firstConcrete &&
+            ([type conformsToType:UTTypeData] || [type conformsToType:UTTypeContent]) &&
+            type.preferredFilenameExtension.length > 0) {
+            firstConcrete = typeId;
+        }
+    }
+    return firstConcrete;
+}
+
+- (BOOL)isPureWebURLProvider:(NSItemProvider *)itemProvider {
+    if (![itemProvider hasItemConformingToTypeIdentifier:UTTypeURL.identifier]) {
+        return NO;
+    }
+    if ([itemProvider hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier] ||
+        [itemProvider hasItemConformingToTypeIdentifier:UTTypeImage.identifier] ||
+        [itemProvider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier] ||
+        [itemProvider hasItemConformingToTypeIdentifier:UTTypePDF.identifier] ||
+        [itemProvider hasItemConformingToTypeIdentifier:UTTypePlainText.identifier]) {
+        return NO;
+    }
+    return [self preferredConcreteFileTypeIdentifierForProvider:itemProvider].length == 0;
+}
+
+/// Priority 2: Load a local file URL directly without extra export/re-encoding.
+- (void)loadFileURLItem:(NSItemProvider *)itemProvider handler:(ItemLoadHandler)handler {
+    [itemProvider loadItemForTypeIdentifier:UTTypeFileURL.identifier
+                                    options:nil
+                          completionHandler:^(id<NSSecureCoding, NSObject> _Nullable item, NSError * _Nullable error) {
+        @autoreleasepool {
+            NSURL *url = nil;
+            if (!error) {
+                if ([item isKindOfClass:[NSURL class]]) {
+                    url = (NSURL *)item;
+                } else if ([item isKindOfClass:[NSString class]]) {
+                    url = [NSURL URLWithString:(NSString *)item];
+                } else if ([item isKindOfClass:[NSData class]]) {
+                    NSString *str = [[NSString alloc] initWithData:(NSData *)item encoding:NSUTF8StringEncoding];
+                    if (str.length > 0) {
+                        url = [NSURL URLWithString:[str stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]];
+                    }
+                }
+            } else {
+                Warning("[InputProvider] file-url load failed index=%ld code=%ld domain=%@",
+                        (long)(self.currentIndex + 1), (long)error.code, error.domain ?: @"");
+            }
+            if (url && url.isFileURL) {
+                [self copyLocalFileURL:url provider:itemProvider handler:handler];
+                return;
+            }
+            if (url) {
+                Debug("[InputProvider] file-url returned non-file scheme=%@; falling back", url.scheme ?: @"");
+            } else if (!error && [itemProvider canLoadObjectOfClass:[NSURL class]]) {
+                Debug("[InputProvider] file-url item class=%@; trying loadObjectOfClass:NSURL", NSStringFromClass([item class]) ?: @"nil");
+                [itemProvider loadObjectOfClass:[NSURL class] completionHandler:^(NSURL * _Nullable loadedURL, NSError * _Nullable loadError) {
+                    @autoreleasepool {
+                        if (!loadError && loadedURL.isFileURL) {
+                            [self copyLocalFileURL:loadedURL provider:itemProvider handler:handler];
+                            return;
+                        }
+                        [self fallbackAfterFileURLForProvider:itemProvider error:loadError ?: error handler:handler];
+                    }
+                }];
+                return;
+            }
+            [self fallbackAfterFileURLForProvider:itemProvider error:error handler:handler];
+        }
+    }];
+}
+
+- (void)copyLocalFileURL:(NSURL *)url provider:(NSItemProvider *)itemProvider handler:(ItemLoadHandler)handler {
+    NSDate *modDate = [self modificationDateOfURL:url];
+    NSString *name = url.lastPathComponent.length > 0 ? url.lastPathComponent : (itemProvider.suggestedName ?: @"file");
+    NSURL *targetUrl = [self uniqueTargetUrlForName:name];
+    if ([Utils copyFile:url to:targetUrl]) {
+        [self addUploadFileAtURL:targetUrl lastModified:modDate];
+        [self loadPreviewImageWith:itemProvider toTargetUrl:targetUrl lastModified:modDate handler:handler];
+        return;
+    }
+    Warning("[InputProvider] file-url copy failed index=%ld", (long)(self.currentIndex + 1));
+    [self handleFailure:handler];
+}
+
+- (void)fallbackAfterFileURLForProvider:(NSItemProvider *)itemProvider error:(nullable NSError *)error handler:(ItemLoadHandler)handler {
+    NSString *concreteTypeId = [self preferredConcreteFileTypeIdentifierForProvider:itemProvider];
+    if (concreteTypeId.length > 0) {
+        [self loadConcreteFileItem:itemProvider typeIdentifier:concreteTypeId handler:handler];
+    } else if ([self isPureWebURLProvider:itemProvider]) {
+        self.skippedWebURLCount++;
+        Debug("[InputProvider] skip non-file URL after file-url fallback index=%ld", (long)(self.currentIndex + 1));
+        if (handler) handler(NO);
+    } else if (error) {
+        [self handleFailure:handler];
+    } else {
+        [self loadLegacyItem:itemProvider handler:handler];
+    }
+}
+
+/// Priority 3: Load a concrete file UTI (e.g. com.adobe.pdf, Office doc) via file representation,
+/// copying the file into tmpdir before the completion callback returns.
+- (void)loadConcreteFileItem:(NSItemProvider *)itemProvider typeIdentifier:(NSString *)typeId handler:(ItemLoadHandler)handler {
+    UTType *utType = [UTType typeWithIdentifier:typeId];
+    NSString *preferredExt = utType.preferredFilenameExtension;
+
+    [itemProvider loadFileRepresentationForTypeIdentifier:typeId
+                                        completionHandler:^(NSURL * _Nullable url, NSError * _Nullable error) {
+        @autoreleasepool {
+            if (url) {
+                NSString *baseName = itemProvider.suggestedName.length > 0 ? itemProvider.suggestedName : url.lastPathComponent;
+                if (baseName.length == 0) {
+                    baseName = [NSString stringWithFormat:@"FILE_%@", [self timestampString]];
+                }
+                NSString *fileName = preferredExt.length > 0 ? [self fileName:baseName ensuringExtension:preferredExt] : baseName;
+                NSURL *targetUrl = [self uniqueTargetUrlForName:fileName];
+                if ([Utils copyFile:url to:targetUrl]) {
+                    NSDate *modDate = [self modificationDateOfURL:url];
+                    [self addUploadFileAtURL:targetUrl lastModified:modDate];
+                    [self loadPreviewImageWith:itemProvider toTargetUrl:targetUrl lastModified:modDate handler:handler];
+                    return;
+                }
+                Warning("[InputProvider] concrete file copy failed index=%ld type=%@", (long)(self.currentIndex + 1), typeId);
+            } else if (error) {
+                Warning("[InputProvider] loadFileRepresentation failed index=%ld type=%@ code=%ld domain=%@",
+                        (long)(self.currentIndex + 1), typeId, (long)error.code, error.domain ?: @"");
+            }
+            [self loadConcreteFileDataItem:itemProvider typeIdentifier:typeId preferredExt:preferredExt handler:handler];
+        }
+    }];
+}
+
+- (void)loadConcreteFileDataItem:(NSItemProvider *)itemProvider
+                  typeIdentifier:(NSString *)typeId
+                    preferredExt:(nullable NSString *)preferredExt
+                         handler:(ItemLoadHandler)handler {
+    [itemProvider loadDataRepresentationForTypeIdentifier:typeId
+                                        completionHandler:^(NSData * _Nullable data, NSError * _Nullable error) {
+        @autoreleasepool {
+            if (data.length > 0) {
+                NSString *baseName = itemProvider.suggestedName.length > 0
+                    ? itemProvider.suggestedName
+                    : [NSString stringWithFormat:@"FILE_%@", [self timestampString]];
+                NSString *fileName = preferredExt.length > 0 ? [self fileName:baseName ensuringExtension:preferredExt] : baseName;
+                NSURL *targetUrl = [self uniqueTargetUrlForName:fileName];
+                [self writeData:data toTarget:targetUrl andPrivewImage:nil handler:handler];
+                return;
+            }
+            Warning("[InputProvider] loadDataRepresentation failed index=%ld type=%@ code=%ld domain=%@",
+                    (long)(self.currentIndex + 1), typeId, (long)error.code, error.domain ?: @"");
+            [self handleFailure:handler];
+        }
+    }];
+}
+
 #pragma mark - Legacy loadItem flow
 
-/// Original flow: load public.url (files, ics) or public.item and dispatch on the
-/// returned object class (NSURL / UIImage / NSString).
+/// Fallback flow for plain text, UIImage-only, and miscellaneous items.
+/// Avoids requesting "public.url" ahead of plain text so composite Safari items do not fail.
 - (void)loadLegacyItem:(NSItemProvider *)itemProvider handler:(ItemLoadHandler)handler {
-    if ([itemProvider hasItemConformingToTypeIdentifier:UTTypeItem.identifier] ||
-        [itemProvider hasItemConformingToTypeIdentifier:@"public.url"]) {
+    NSString *typeIdentifier = nil;
+    if ([itemProvider hasItemConformingToTypeIdentifier:UTTypePlainText.identifier]) {
+        typeIdentifier = UTTypePlainText.identifier;
+    } else if ([itemProvider hasItemConformingToTypeIdentifier:UTTypeItem.identifier]) {
+        typeIdentifier = UTTypeItem.identifier;
+    } else if ([itemProvider hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier]) {
+        typeIdentifier = UTTypeFileURL.identifier;
+    }
 
-        // Files or ics need to call with "public.url" as identifier
-        NSString *typeIdentifier = UTTypeItem.identifier;
-        if ([itemProvider hasItemConformingToTypeIdentifier:@"public.url"]) {
-            typeIdentifier = @"public.url";
-        }
-
+    if (typeIdentifier) {
         [itemProvider loadItemForTypeIdentifier:typeIdentifier
                                         options:nil
                               completionHandler:^(id<NSSecureCoding, NSObject> _Nullable item, NSError * _Null_unspecified error) {
             @autoreleasepool {
                 if (!error) {
+                    if ([typeIdentifier isEqualToString:UTTypePlainText.identifier] && [item isKindOfClass:[NSData class]]) {
+                        NSString *text = [[NSString alloc] initWithData:(NSData *)item encoding:NSUTF8StringEncoding];
+                        if (text.length > 0) {
+                            [self loadMatchingItem:text provider:itemProvider handler:handler];
+                            return;
+                        }
+                    }
                     [self loadMatchingItem:item provider:itemProvider handler:handler];
                 } else {
-                    Warning("Failed to load item at index %ld: %@", (long)self.currentIndex, error);
-                    if (handler) handler(false);
+                    Warning("[InputProvider] legacy load failed index=%ld type=%@ code=%ld domain=%@",
+                            (long)(self.currentIndex + 1), typeIdentifier, (long)error.code, error.domain ?: @"");
+                    [self handleFailure:handler];
                 }
             }
         }];
     } else {
-        Warning("Unsupported item type at index %ld", (long)self.currentIndex);
-        if (handler) handler(false);
+        Warning("[InputProvider] unsupported item type index=%ld", (long)(self.currentIndex + 1));
+        [self handleFailure:handler];
     }
 }
 
@@ -693,6 +918,12 @@ static const NSUInteger kMaxFileExtensionBytes = 64;
         }
     } else if ([item isKindOfClass:[NSURL class]]) {
         NSURL *url = (NSURL *)item;
+        if (!url.isFileURL) {
+            self.skippedWebURLCount++;
+            Debug("[InputProvider] skip non-file URL scheme=%@ index=%ld", url.scheme ?: @"", (long)(self.currentIndex + 1));
+            if (handler) handler(false);
+            return;
+        }
         NSDate *modDate = [self modificationDateOfURL:url];
         NSURL *targetUrl = [self uniqueTargetUrlForName:url.lastPathComponent];
         BOOL ret = [Utils copyFile:url to:targetUrl];
@@ -790,9 +1021,10 @@ static const NSUInteger kMaxFileExtensionBytes = 64;
     }
 }
 
-/// Handle failure for a single item - continues processing remaining items
+/// Handle failure for a single real item - continues processing remaining items
 - (void)handleFailure:(ItemLoadHandler)handler {
-    Warning("Failed to process item");
+    self.failedRealItemCount++;
+    Warning("[InputProvider] failed item index=%ld", (long)(self.currentIndex + 1));
     if (handler) {
         handler(false);
     }
@@ -803,7 +1035,8 @@ static const NSUInteger kMaxFileExtensionBytes = 64;
 
 /// Handle failure with custom error message - continues processing remaining items
 - (void)handleFailure:(ItemLoadHandler)handler withErrorDisplayMessage:(NSString *)errorMessage {
-    Warning("Failed to process item: %@", errorMessage);
+    self.failedRealItemCount++;
+    Warning("[InputProvider] failed item index=%ld msg=%@", (long)(self.currentIndex + 1), errorMessage ?: @"");
     if (errorMessage) {
         self.lastErrorMessage = errorMessage;
     }
